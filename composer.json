@@ -1,0 +1,32 @@
+{
+    "name": "marilena/mago-phpstan-bridge",
+    "description": "Run PHPStan rules inside Mago: Mago infers the types, PHPStan's rules and class reflection do the rest.",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.3",
+        "carthage-software/mago": "^1.67",
+        "phpstan/phpstan": "^2.1"
+    },
+    "autoload": {
+        "psr-4": {
+            "MagoPhpstanBridge\\": "src/"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "MagoPhpstanBridge\\Example\\": "examples/"
+        }
+    },
+    "scripts": {
+        "stan": "phpstan analyse",
+        "parity": "@php bin/compare.php fixtures",
+        "qa": [
+            "@stan",
+            "@parity"
+        ]
+    }
+}
