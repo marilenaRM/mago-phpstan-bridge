@@ -11,11 +11,17 @@ declare(strict_types=1);
 
 use Mago\Sdk\Extension;
 use Mago\Sdk\Worker;
+use MagoPhpstanBridge\Node\ReturnStatementsNodeFactory;
 use MagoPhpstanBridge\PhpstanRulesPlugin;
 use MagoPhpstanBridge\Scope\FunctionReflectionFactory;
 use MagoPhpstanBridge\TraitUsers;
 use PHPStan\DependencyInjection\ContainerFactory;
 use PHPStan\File\FileFinder;
+use PHPStan\Node\ClosureReturnStatementsNode;
+use PHPStan\Node\FileNode;
+use PHPStan\Node\FunctionReturnStatementsNode;
+use PHPStan\Node\MethodReturnStatementsNode;
+use PHPStan\Node\ReturnStatementsNode;
 use PHPStan\Parser\Parser;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Rules\Rule;
@@ -47,10 +53,11 @@ foreach ($container->getServicesByTag('phpstan.rules.rule') as $rule) {
         continue;
     }
 
-    // Virtual nodes (InClassNode, FileNode, CollectedDataNode...) are produced by
-    // PHPStan's NodeScopeResolver, which does not run here.
-    if (str_starts_with($rule->getNodeType(), 'PHPStan\\Node\\')) {
-        fwrite(STDERR, sprintf("[bridge] skipped %s: virtual node %s is not supported\n", $rule::class, $rule->getNodeType()));
+    // Virtual nodes (InClassNode, CollectedDataNode...) are produced by PHPStan's
+    // NodeScopeResolver, which does not run here; the bridge builds only these.
+    $nodeType = $rule->getNodeType();
+    if (str_starts_with($nodeType, 'PHPStan\\Node\\') && !\in_array($nodeType, [FileNode::class, ReturnStatementsNode::class, FunctionReturnStatementsNode::class, MethodReturnStatementsNode::class, ClosureReturnStatementsNode::class], true)) {
+        fwrite(STDERR, sprintf("[bridge] skipped %s: virtual node %s is not supported\n", $rule::class, $nodeType));
 
         continue;
     }
@@ -66,6 +73,7 @@ $parser = $container->getService('currentPhpVersionRichParser');
 fwrite(STDERR, sprintf("[bridge] %d rule(s) bridged from %s\n", count($rules), $config));
 
 $reflectionProvider = $container->getByType(ReflectionProvider::class);
+$functionReflectionFactory = FunctionReflectionFactory::fromContainer($container);
 
 (new Worker(new Extension(
     identifier: 'marilena/mago-phpstan-bridge',
@@ -76,7 +84,7 @@ $reflectionProvider = $container->getByType(ReflectionProvider::class);
             $rules,
             $parser,
             $reflectionProvider,
-            FunctionReflectionFactory::fromContainer($container),
+            $functionReflectionFactory,
             new TraitUsers($reflectionProvider, static function () use ($container, $paths): array {
                 // The files PHPStan itself would analyse: a trait is analysed only for their classes.
                 $fileFinder = $container->getService('fileFinderAnalyse');
@@ -84,6 +92,7 @@ $reflectionProvider = $container->getByType(ReflectionProvider::class);
 
                 return array_values($fileFinder->findFiles($paths)->getFiles());
             }),
+            new ReturnStatementsNodeFactory($reflectionProvider, $functionReflectionFactory),
         ),
     ],
 )))->run();

@@ -13,12 +13,18 @@ use Mago\Sdk\Analyzer\PluginRegistry;
 use Mago\Sdk\Reporting\Issue;
 use Mago\Sdk\Reporting\Level;
 use Mago\Sdk\Span;
+use MagoPhpstanBridge\Node\ReturnStatementsNodeFactory;
 use MagoPhpstanBridge\Scope\ExpressionTypes;
 use MagoPhpstanBridge\Scope\FunctionReflectionFactory;
 use MagoPhpstanBridge\Scope\MagoScope;
 use MagoPhpstanBridge\Type\TypeMapper;
 use PhpParser\Node;
 use PhpParser\NodeTraverser;
+use PHPStan\Node\ClosureReturnStatementsNode;
+use PHPStan\Node\FileNode;
+use PHPStan\Node\FunctionReturnStatementsNode;
+use PHPStan\Node\MethodReturnStatementsNode;
+use PHPStan\Node\ReturnStatementsNode;
 use PHPStan\Parser\Parser;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Rules\LineRuleError;
@@ -37,6 +43,9 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
 
     private readonly TypeMapper $mapper;
 
+    /** Whether a rule listens to the ReturnStatementsNode the bridge builds, which costs reflection. */
+    private readonly bool $buildsReturnStatements;
+
     /**
      * @param list<Rule<Node>> $rules
      */
@@ -46,8 +55,15 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         private readonly ReflectionProvider $reflectionProvider,
         private readonly FunctionReflectionFactory $functionReflectionFactory,
         private readonly TraitUsers $traitUsers,
+        private readonly ReturnStatementsNodeFactory $returnStatementsNodeFactory,
     ) {
         $this->mapper = new TypeMapper();
+        $this->buildsReturnStatements = [] !== array_filter(
+            $rules,
+            static fn (Rule $rule): bool => is_a(MethodReturnStatementsNode::class, $rule->getNodeType(), true)
+                || is_a(FunctionReturnStatementsNode::class, $rule->getNodeType(), true)
+                || is_a(ClosureReturnStatementsNode::class, $rule->getNodeType(), true),
+        );
     }
 
     public function getDefinition(): PluginDefinition
@@ -77,21 +93,48 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         $ast = $this->parser->parseString($source->contents);
 
         $types = ExpressionTypes::fromAnalysis($context->analysis);
-        $onNode = function (Node $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function) use ($context, $source, $types): void {
-            $this->dispatch($node, $context, $source->contents, new MagoScope(
-                $source->path,
-                $types,
-                $this->mapper,
-                $this->reflectionProvider,
-                $namespace,
-                $className,
-                $traitName,
-                $function,
-                $this->functionReflectionFactory,
-            ));
+        $scopeFor = fn (?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function): MagoScope => new MagoScope(
+            $source->path,
+            $types,
+            $this->mapper,
+            $this->reflectionProvider,
+            $namespace,
+            $className,
+            $traitName,
+            $function,
+            $this->functionReflectionFactory,
+        );
+        $onNode = function (Node $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function) use ($context, $source, $scopeFor): void {
+            $this->dispatch($node, $context, $source->contents, $scopeFor($namespace, $className, $traitName, $function));
+
+            // What PHPStan's ClassMethodHandler, FunctionHandler and ClosureProcessor emit after the body;
+            // the order is not a rule's concern. Inside a closure, getFunction() stays the enclosing one.
+            if ($this->buildsReturnStatements && ($node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassMethod || $node instanceof Node\Expr\Closure)) {
+                $bodyScope = $scopeFor($namespace, $className, $traitName, $node instanceof Node\Expr\Closure ? $function : $node);
+                try {
+                    $returnStatements = $this->returnStatementsNodeFactory->create($node, $bodyScope);
+                } catch (\Throwable $e) {
+                    $this->reportUnsupported($context, $node, sprintf('%s could not be built', ReturnStatementsNode::class), $e);
+                    $returnStatements = null;
+                }
+                if (null !== $returnStatements) {
+                    $this->runRules($returnStatements, $context, $source->contents, $bodyScope);
+                }
+            }
+        };
+        $nameAnonymousClass = function (Node\Stmt\Class_ $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function) use ($scopeFor): ?string {
+            try {
+                return $this->reflectionProvider->getAnonymousClassReflection($node, $scopeFor($namespace, $className, $traitName, $function))->getName();
+            } catch (\Throwable) {
+                // Without it the class body has no class reflection, as before PHPStan named it.
+                return null;
+            }
         };
 
-        $visitor = new ContextVisitor($onNode);
+        // Rules on PHPStan's FileNode get the whole file as one node.
+        $this->runRules(new FileNode($ast), $context, $source->contents, $scopeFor(null, null, null, null));
+
+        $visitor = new ContextVisitor($onNode, $nameAnonymousClass);
         (new NodeTraverser($visitor))->traverse($ast);
 
         // Like PHPStan's TraitUseHandler: a trait's body is analysed once per analysed class
@@ -104,7 +147,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
 
             foreach ($this->traitUsers->usingClasses($context->codebase, $traitName) as $className) {
                 $takesMethod = fn (string $method): bool => $this->traitUsers->takesMethodFromTrait($className, $traitName, $method);
-                (new NodeTraverser(ContextVisitor::inTrait($onNode, $traitName, $className, $takesMethod)))->traverse($trait->stmts);
+                (new NodeTraverser(ContextVisitor::inTrait($onNode, $nameAnonymousClass, $traitName, $className, $takesMethod)))->traverse($trait->stmts);
             }
         }
 
@@ -151,10 +194,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             try {
                 $errors = $rule->processNode($node, $scope);
             } catch (\Throwable $e) {
-                $context->report(Level::Warning, self::UNSUPPORTED_CODE, Issue::new(
-                    sprintf('%s could not run: %s', $rule::class, $e->getMessage()),
-                    new Span($node->getStartFilePos(), $node->getEndFilePos() + 1),
-                ));
+                $this->reportUnsupported($context, $node, sprintf('%s could not run', $rule::class), $e);
 
                 continue;
             }
@@ -167,6 +207,14 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
                 $context->report(Level::Error, $error->getIdentifier(), Issue::new($error->getMessage(), $span));
             }
         }
+    }
+
+    private function reportUnsupported(AfterFileAnalysisContext $context, Node $node, string $what, \Throwable $e): void
+    {
+        $context->report(Level::Warning, self::UNSUPPORTED_CODE, Issue::new(
+            sprintf('%s: %s', $what, $e->getMessage()),
+            new Span($node->getStartFilePos(), $node->getEndFilePos() + 1),
+        ));
     }
 
     /**

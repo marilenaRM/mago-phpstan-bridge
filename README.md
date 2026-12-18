@@ -30,9 +30,30 @@ declared, but once for each class or enum of the analysed files that `use`s it (
 through another trait; not for a subclass), with that class as `getClassReflection()`, the
 trait as `getTraitReflection()`, and `$this` typed as the class.
 
+An anonymous class gets the class reflection PHPStan gives it
+(`ReflectionProvider::getAnonymousClassReflection()`).
+
+Two virtual nodes are built:
+
+- `FileNode`, the whole file, as PHPStan builds it.
+- `ReturnStatementsNode` (`MethodReturnStatementsNode`, `FunctionReturnStatementsNode`,
+  `ClosureReturnStatementsNode`) once a method, function or closure with a body has been handed
+  to the rules. PHPStan fills it from its flow
+  analysis, which Mago does not expose, so the bridge rebuilds only part of it from the syntax:
+  - `getReturnStatements()` and `getYieldStatements()`, closures and nested classes excluded;
+  - `getImpurePoints()`: one for each method, static method and function call whose callee is
+    known, with the purity PHPStan's reflection gives it (a single-variant callee's signature is
+    used, without argument-based selection), plus PHPStan's uncertain point for an unknown
+    instance method. Other impure points (assignments, `echo`, `new`, unknown functions) are
+    missing.
+  - Empty: `getExecutionEnds()`, `getReturnStatementsAfterFinally()`, and the exit points,
+    throw points and end statements of `getStatementResult()`, whose `isAlwaysTerminating()`
+    is always false. A rule relying on them gets wrong answers, not an error.
+
 ## Not supported
 
-- Virtual nodes (`InClassNode`, `InClassMethodNode`, `FileNode`, `CollectedDataNode`…) and
+- Virtual nodes other than the two above (`InClassNode`, `InClassMethodNode`,
+  arrow functions' and property hooks' return statements, `CollectedDataNode`…) and
   therefore collectors: they come from PHPStan's analyser, which does not run here.
 - PHPStan's own rules.
 - `Scope` methods other than `getType`, `getNativeType` (= inferred type: Mago keeps no
@@ -40,8 +61,7 @@ trait as `getTraitReflection()`, and `$this` typed as the class.
   `getNamespace`, `resolveName`, `getFile`, `getFileDescription`, `getFunction`,
   `getFunctionType`. Dependency tracking (`track*Dependency()`) is a no-op: it feeds
   PHPStan's result cache.
-- `getFunction()` inside an anonymous class or a property hook: the bridge has no
-  reflection to build it from.
+- `getFunction()` inside a property hook: the bridge has no reflection to build it from.
 - Trait method aliases (`use T { foo as bar; }`): PHPStan renames the method it analyses, the bridge does not.
 - The worker loads this repository's autoloader only: rules from another project must be
   autoloadable from here (see `autoload-dev` in `composer.json`).
@@ -49,15 +69,17 @@ trait as `getTraitReflection()`, and `$this` typed as the class.
 
 ## Example rules
 
-`examples/Rule/` holds five rules, each exercising a different part of the bridge:
+`examples/Rule/` holds seven rules, each exercising a different part of the bridge:
 
 | Rule | Exercises |
 | :--- | :--- |
 | `StrictInArrayRule` | scalar types: `getType()`, `getIterableValueType()`, `isInteger()` |
 | `MutableDateTimeModifyRule` | object types: `TypeCombinator::removeNull()`, `getObjectClassReflections()`, `ClassReflection::is()`, nullsafe calls |
-| `ContainerServiceLookupRule` | class context: `getClassReflection()`, `getConstantStrings()`, literal class-strings |
+| `ContainerServiceLookupRule` | class context: `getClassReflection()` (anonymous classes included), `getConstantStrings()`, literal class-strings, intersection types |
 | `ExitInFunctionRule` | function context: `getFunction()` in functions, methods and closures, phpDoc and `#[\Deprecated]` deprecation |
 | `DiscardedSprintfRule` | parser visitors: reads an attribute set by `examples/Visitor/DiscardedResultVisitor`, a `phpstan.parser.richParserNodeVisitor` service |
+| `MissingStrictTypesRule` | the `FileNode` virtual node |
+| `UnclosedOutputBufferRule` | the `ReturnStatementsNode` virtual node: impure points of function, method and closure bodies |
 
 ## Run
 

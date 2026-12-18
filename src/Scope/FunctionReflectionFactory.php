@@ -118,7 +118,7 @@ final class FunctionReflectionFactory
 
     private function createMethod(ClassMethod $node, MagoScope $scope): PhpMethodFromParserNodeReflection
     {
-        // In an anonymous class the bridge has no class reflection, which a method needs.
+        // Without a class reflection (an anonymous class PHPStan could not name), there is no method reflection.
         $classReflection = $scope->getClassReflection() ?? throw UnsupportedScopeMethod::named('getFunction');
 
         [$templateTypeMap, $phpDocParameterTypes, $immediatelyInvokedCallableParameters, $closureThisTypeParameters, $phpDocReturnType, $throwType, $deprecatedDescription, $isDeprecated, $isInternal, $isFinal, $isPure, $acceptsNamedArguments, , $phpDocComment, $asserts, $selfOutType, $parameterOutTypes, , , , $pureUnlessCallableIsImpureParameters, $pureUnlessParameterPassedParameters] = $this->phpDocsResolver->getPhpDocs($scope, $node);

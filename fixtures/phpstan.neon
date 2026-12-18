@@ -11,6 +11,8 @@ rules:
     - MagoPhpstanBridge\Example\Rule\ContainerServiceLookupRule
     - MagoPhpstanBridge\Example\Rule\ExitInFunctionRule
     - MagoPhpstanBridge\Example\Rule\DiscardedSprintfRule
+    - MagoPhpstanBridge\Example\Rule\MissingStrictTypesRule
+    - MagoPhpstanBridge\Example\Rule\UnclosedOutputBufferRule
 
 services:
     -

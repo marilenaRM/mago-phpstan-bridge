@@ -22,7 +22,7 @@ final class ContextVisitor extends NodeVisitorAbstract
 {
     private const BODY_OF = 'magoBridgeBodyOf';
 
-    /** @var list<array{?string, ?string}> class name (null when anonymous), trait name; innermost last */
+    /** @var list<array{?string, ?string}> class name, trait name; innermost last */
     private array $classes = [];
 
     /** @var list<Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null> innermost last; a class body pushes null */
@@ -35,11 +35,12 @@ final class ContextVisitor extends NodeVisitorAbstract
     private ?\Closure $takesMethod = null;
 
     /**
-     * @param \Closure(Node, ?string, ?string, ?string, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null): void $onNode
-     *                                                                                                                              node, namespace, class name, trait name, enclosing function
+     * @param \Closure(Node, ?string, ?string, ?string, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null): void     $onNode             node, namespace, class name, trait name, enclosing function
+     * @param \Closure(Node\Stmt\Class_, ?string, ?string, ?string, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null): ?string $nameAnonymousClass the name PHPStan gives an anonymous class, in the same context
      */
     public function __construct(
         private readonly \Closure $onNode,
+        private readonly \Closure $nameAnonymousClass,
         private ?string $namespace = null,
     ) {
     }
@@ -47,13 +48,14 @@ final class ContextVisitor extends NodeVisitorAbstract
     /**
      * A visitor for the statements of $trait, analysed as part of $className.
      *
-     * @param \Closure(Node, ?string, ?string, ?string, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null): void $onNode
-     * @param \Closure(string): bool                                                                                                $takesMethod whether the class takes the named method from the trait
+     * @param \Closure(Node, ?string, ?string, ?string, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null): void     $onNode
+     * @param \Closure(Node\Stmt\Class_, ?string, ?string, ?string, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null): ?string $nameAnonymousClass
+     * @param \Closure(string): bool                                                                                                     $takesMethod        whether the class takes the named method from the trait
      */
-    public static function inTrait(\Closure $onNode, string $traitName, string $className, \Closure $takesMethod): self
+    public static function inTrait(\Closure $onNode, \Closure $nameAnonymousClass, string $traitName, string $className, \Closure $takesMethod): self
     {
         $separator = strrpos($traitName, '\\');
-        $visitor = new self($onNode, false === $separator ? null : substr($traitName, 0, $separator));
+        $visitor = new self($onNode, $nameAnonymousClass, false === $separator ? null : substr($traitName, 0, $separator));
         $visitor->classes[] = [$className, $traitName];
         $visitor->functions[] = null;
         $visitor->takesMethod = $takesMethod;
@@ -89,7 +91,8 @@ final class ContextVisitor extends NodeVisitorAbstract
             return NodeVisitor::DONT_TRAVERSE_CHILDREN;
         }
 
-        ($this->onNode)($node, $this->namespace, $className, $traitName, end($this->functions) ?: null);
+        $function = end($this->functions) ?: null;
+        ($this->onNode)($node, $this->namespace, $className, $traitName, $function);
 
         if ($node instanceof Node\Stmt\Trait_) {
             $this->traits[] = $node;
@@ -99,7 +102,12 @@ final class ContextVisitor extends NodeVisitorAbstract
 
         if ($node instanceof Node\Stmt\ClassLike) {
             // PHPStan's AnonymousClassNode leaves namespacedName uninitialised.
-            $this->classes[] = [($node->namespacedName ?? null)?->toString(), null];
+            $this->classes[] = [
+                $node instanceof Node\Stmt\Class_ && $node->isAnonymous()
+                    ? ($this->nameAnonymousClass)($node, $this->namespace, $className, $traitName, $function)
+                    : ($node->namespacedName ?? null)?->toString(),
+                null,
+            ];
             $this->functions[] = null;
         }
 

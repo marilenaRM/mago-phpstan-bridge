@@ -88,13 +88,23 @@ final class TypeMapper
             },
             $atomic instanceof MagoMixedType => new MixedType(),
             $atomic instanceof ScalarType => $this->mapScalar($atomic),
-            $atomic instanceof NamedObjectType => new ObjectType($atomic->name),
+            $atomic instanceof NamedObjectType => $this->mapNamedObject($atomic),
             $atomic instanceof EnumType => null === $atomic->case ? new ObjectType($atomic->name) : new EnumCaseObjectType($atomic->name, $atomic->case),
             $atomic instanceof AnyObjectType => new ObjectWithoutClassType(),
             $atomic instanceof ListType => $this->mapList($atomic),
             $atomic instanceof KeyedArrayType => $this->mapKeyedArray($atomic),
             default => $this->unknown($atomic),
         };
+    }
+
+    private function mapNamedObject(NamedObjectType $object): Type
+    {
+        $type = new ObjectType($object->name);
+
+        // `A&B` is a named object carrying the other parts of the intersection.
+        return null === $object->intersections || [] === $object->intersections
+            ? $type
+            : TypeCombinator::intersect($type, ...array_map($this->mapAtomic(...), $object->intersections));
     }
 
     private function mapScalar(ScalarType $scalar): Type
