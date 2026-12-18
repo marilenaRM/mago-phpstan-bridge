@@ -63,8 +63,8 @@ Two virtual nodes are built:
   PHPStan's result cache.
 - `getFunction()` inside a property hook: the bridge has no reflection to build it from.
 - Trait method aliases (`use T { foo as bar; }`): PHPStan renames the method it analyses, the bridge does not.
-- The worker loads this repository's autoloader only: rules from another project must be
-  autoloadable from here (see `autoload-dev` in `composer.json`).
+- Rules must be autoloadable from this repository (see `autoload-dev` in `composer.json`) or
+  from the analysed project's Composer autoloader; the config's `bootstrapFiles` are not run.
 - Each worker boots PHPStan's container for reflection and the rule list, which adds to its start-up time.
 
 ## Example rules
@@ -94,6 +94,21 @@ the rules of `fixtures/phpstan.neon`, and fails unless both report the same
 
 The worker is wired as a Mago extension host in `fixtures/mago.toml`; `MAGO_PHPSTAN_CONFIG`
 names the PHPStan config whose `rules:` it runs.
+
+The worker must run in the analysed project's root, as PHPStan's CLI does. Mago sends file paths
+relative to its workspace, and starts workers in the configuration file's directory. When
+`mago.toml` is not at the workspace root, set the extension host's `working-directory`. Otherwise
+each file not found from the worker's directory gets a `MagoBridgeUnsupported` warning saying so.
+A file that happens to exist at the same relative path there cannot be told apart. From that
+directory, like PHPStan's CLI, the worker loads the project's Composer autoloader (`vendor-dir`
+honoured), with its own loader in front.
+
+```toml
+[extension-hosts.phpstan]
+command = ["php", "/path/to/mago-phpstan-bridge/worker.php"]
+working-directory = "/path/to/project"
+environment = { MAGO_PHPSTAN_CONFIG = "/path/to/phpstan.neon" }
+```
 
 Set `MAGO_PHPSTAN_BRIDGE_DEBUG=/path/to/log` to log, per file, type lookups that found no Mago
 type and Mago types mapped to `mixed`.
