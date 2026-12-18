@@ -39,10 +39,21 @@ foreach (json_decode(implode("\n", $out), true, flags: JSON_THROW_ON_ERROR)['iss
 
 sort($phpstan);
 sort($mago);
-$onlyPhpstan = array_diff($phpstan, $mago);
-$onlyMago = array_diff($mago, $phpstan);
+// Multiset difference: a trait analysed for two classes reports the same line twice.
+$minus = static function (array $from, array $remove): array {
+    foreach ($remove as $line) {
+        $key = array_search($line, $from, true);
+        if (false !== $key) {
+            unset($from[$key]);
+        }
+    }
 
-printf("PHPStan: %d  Mago+bridge: %d  identical: %d  (mago run %.0f ms)\n", count($phpstan), count($mago), count(array_intersect($phpstan, $mago)), $magoMs);
+    return array_values($from);
+};
+$onlyPhpstan = $minus($phpstan, $mago);
+$onlyMago = $minus($mago, $phpstan);
+
+printf("PHPStan: %d  Mago+bridge: %d  identical: %d  (mago run %.0f ms)\n", count($phpstan), count($mago), count($phpstan) - count($onlyPhpstan), $magoMs);
 foreach ($onlyPhpstan as $line) {
     echo "  only PHPStan: $line\n";
 }

@@ -12,7 +12,7 @@ rewritten. It is not a package to install in production.
 | Concern | Provided by |
 | :--- | :--- |
 | Parsing, type inference, control flow | Mago (Rust) |
-| AST handed to the rules | nikic/php-parser, re-parsing the source Mago sends |
+| AST handed to the rules | PHPStan's own parser, re-parsing the source Mago sends: names resolved and parser visitors run, `phpstan.parser.richParserNodeVisitor` services included |
 | `Scope::getType()` | Mago's inferred expression types, looked up by byte span, converted to PHPStan types (`src/Type/TypeMapper.php`) |
 | Class reflection (`ClassReflection`, `ObjectType`…) | PHPStan's own `ReflectionProvider`, booted from the project's PHPStan config |
 | Rule list | The `rules:` of that PHPStan config (third-party rules only) |
@@ -25,29 +25,39 @@ Mago as a `MagoBridgeUnsupported` warning instead of running on a guess.
 Mirrors PHPStan's `NodeScopeResolver` on one point: `$a?->b()` is also handed to `MethodCall`
 rules (and `$a?->b` to `PropertyFetch` rules) with `$a` no longer nullable.
 
+Traits follow PHPStan's `TraitUseHandler`: a trait's body is not analysed where it is
+declared, but once for each class or enum of the analysed files that `use`s it (directly or
+through another trait; not for a subclass), with that class as `getClassReflection()`, the
+trait as `getTraitReflection()`, and `$this` typed as the class.
+
 ## Not supported
 
 - Virtual nodes (`InClassNode`, `InClassMethodNode`, `FileNode`, `CollectedDataNode`…) and
   therefore collectors: they come from PHPStan's analyser, which does not run here.
 - PHPStan's own rules.
 - `Scope` methods other than `getType`, `getNativeType` (= inferred type: Mago keeps no
-  separate native type), `getScopeType`, `getClassReflection`, `isInClass`, `isInTrait`,
-  `getNamespace`, `resolveName`, `getFile`, `getFileDescription`. Dependency tracking
-  (`track*Dependency()`) is a no-op: it feeds PHPStan's result cache.
-- Inside a trait, `getClassReflection()` is `null`; PHPStan analyses a trait once per using class.
+  separate native type), `getScopeType`, `getClassReflection`, `getTraitReflection`, `isInClass`, `isInTrait`,
+  `getNamespace`, `resolveName`, `getFile`, `getFileDescription`, `getFunction`,
+  `getFunctionType`. Dependency tracking (`track*Dependency()`) is a no-op: it feeds
+  PHPStan's result cache.
+- `getFunction()` inside an anonymous class or a property hook: the bridge has no
+  reflection to build it from.
+- Trait method aliases (`use T { foo as bar; }`): PHPStan renames the method it analyses, the bridge does not.
 - The worker loads this repository's autoloader only: rules from another project must be
   autoloadable from here (see `autoload-dev` in `composer.json`).
 - Each worker boots PHPStan's container for reflection and the rule list, which adds to its start-up time.
 
 ## Example rules
 
-`examples/Rule/` holds three rules, each exercising a different part of the bridge:
+`examples/Rule/` holds five rules, each exercising a different part of the bridge:
 
 | Rule | Exercises |
 | :--- | :--- |
 | `StrictInArrayRule` | scalar types: `getType()`, `getIterableValueType()`, `isInteger()` |
 | `MutableDateTimeModifyRule` | object types: `TypeCombinator::removeNull()`, `getObjectClassReflections()`, `ClassReflection::is()`, nullsafe calls |
 | `ContainerServiceLookupRule` | class context: `getClassReflection()`, `getConstantStrings()`, literal class-strings |
+| `ExitInFunctionRule` | function context: `getFunction()` in functions, methods and closures, phpDoc and `#[\Deprecated]` deprecation |
+| `DiscardedSprintfRule` | parser visitors: reads an attribute set by `examples/Visitor/DiscardedResultVisitor`, a `phpstan.parser.richParserNodeVisitor` service |
 
 ## Run
 

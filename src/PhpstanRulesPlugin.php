@@ -14,13 +14,12 @@ use Mago\Sdk\Reporting\Issue;
 use Mago\Sdk\Reporting\Level;
 use Mago\Sdk\Span;
 use MagoPhpstanBridge\Scope\ExpressionTypes;
+use MagoPhpstanBridge\Scope\FunctionReflectionFactory;
 use MagoPhpstanBridge\Scope\MagoScope;
 use MagoPhpstanBridge\Type\TypeMapper;
 use PhpParser\Node;
 use PhpParser\NodeTraverser;
-use PhpParser\NodeVisitor\NameResolver;
-use PhpParser\NodeVisitorAbstract;
-use PhpParser\Parser;
+use PHPStan\Parser\Parser;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Rules\LineRuleError;
 use PHPStan\Rules\Rule;
@@ -28,8 +27,9 @@ use PHPStan\Rules\Rule;
 /**
  * Runs PHPStan rules on every file Mago analyses, after Mago has inferred its types.
  *
- * The file is re-parsed with nikic/php-parser so rules get the AST they were written
- * for; each expression's type is looked up in Mago's results by byte span.
+ * The file is re-parsed with PHPStan's own parser, so rules get the AST they were written
+ * for: names resolved and every parser visitor run, the extensions' included. Each
+ * expression's type is looked up in Mago's results by byte span.
  */
 final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
 {
@@ -44,6 +44,8 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         private readonly array $rules,
         private readonly Parser $parser,
         private readonly ReflectionProvider $reflectionProvider,
+        private readonly FunctionReflectionFactory $functionReflectionFactory,
+        private readonly TraitUsers $traitUsers,
     ) {
         $this->mapper = new TypeMapper();
     }
@@ -72,10 +74,10 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
     public function afterFileAnalysis(AfterFileAnalysisContext $context): void
     {
         $source = $context->analysis->getSourceFile();
-        $ast = $this->parser->parse($source->contents) ?? [];
+        $ast = $this->parser->parseString($source->contents);
 
         $types = ExpressionTypes::fromAnalysis($context->analysis);
-        $onNode = function (Node $node, ?string $namespace, ?string $className, bool $inTrait) use ($context, $source, $types): void {
+        $onNode = function (Node $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function) use ($context, $source, $types): void {
             $this->dispatch($node, $context, $source->contents, new MagoScope(
                 $source->path,
                 $types,
@@ -83,51 +85,28 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
                 $this->reflectionProvider,
                 $namespace,
                 $className,
-                $inTrait,
+                $traitName,
+                $function,
+                $this->functionReflectionFactory,
             ));
         };
 
-        // Tracks the namespace and class around each node, which PHPStan's Scope exposes.
-        $dispatcher = new class($onNode) extends NodeVisitorAbstract {
-            private ?string $namespace = null;
-            /** @var list<array{?string, bool}> class name (null when anonymous), is trait */
-            private array $classes = [];
+        $visitor = new ContextVisitor($onNode);
+        (new NodeTraverser($visitor))->traverse($ast);
 
-            /**
-             * @param \Closure(Node, ?string, ?string, bool): void $onNode
-             */
-            public function __construct(private readonly \Closure $onNode)
-            {
+        // Like PHPStan's TraitUseHandler: a trait's body is analysed once per analysed class
+        // that uses it, in that class's context, and never on its own.
+        foreach ($visitor->getTraits() as $trait) {
+            $traitName = $trait->namespacedName?->toString();
+            if (null === $traitName) {
+                continue;
             }
 
-            public function enterNode(Node $node): null
-            {
-                if ($node instanceof Node\Stmt\Namespace_) {
-                    $this->namespace = $node->name?->toString();
-                }
-
-                [$className, $inTrait] = end($this->classes) ?: [null, false];
-                ($this->onNode)($node, $this->namespace, $className, $inTrait);
-
-                if ($node instanceof Node\Stmt\ClassLike) {
-                    $this->classes[] = [$node->namespacedName?->toString(), $node instanceof Node\Stmt\Trait_];
-                }
-
-                return null;
+            foreach ($this->traitUsers->usingClasses($context->codebase, $traitName) as $className) {
+                $takesMethod = fn (string $method): bool => $this->traitUsers->takesMethodFromTrait($className, $traitName, $method);
+                (new NodeTraverser(ContextVisitor::inTrait($onNode, $traitName, $className, $takesMethod)))->traverse($trait->stmts);
             }
-
-            public function leaveNode(Node $node): null
-            {
-                if ($node instanceof Node\Stmt\ClassLike) {
-                    array_pop($this->classes);
-                }
-
-                return null;
-            }
-        };
-
-        $traverser = new NodeTraverser(new NameResolver(), $dispatcher);
-        $traverser->traverse($ast);
+        }
 
         // Mago keeps worker stderr only for failures, so diagnostics go to a file.
         $debugLog = getenv('MAGO_PHPSTAN_BRIDGE_DEBUG');

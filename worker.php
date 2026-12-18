@@ -12,8 +12,11 @@ declare(strict_types=1);
 use Mago\Sdk\Extension;
 use Mago\Sdk\Worker;
 use MagoPhpstanBridge\PhpstanRulesPlugin;
-use PhpParser\ParserFactory;
+use MagoPhpstanBridge\Scope\FunctionReflectionFactory;
+use MagoPhpstanBridge\TraitUsers;
 use PHPStan\DependencyInjection\ContainerFactory;
+use PHPStan\File\FileFinder;
+use PHPStan\Parser\Parser;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Rules\Rule;
 
@@ -55,7 +58,14 @@ foreach ($container->getServicesByTag('phpstan.rules.rule') as $rule) {
     $rules[] = $rule;
 }
 
+// The parser PHPStan analyses with, minus its cache: it runs the extensions'
+// richParserNodeVisitor services, which rules may rely on.
+$parser = $container->getService('currentPhpVersionRichParser');
+\assert($parser instanceof Parser);
+
 fwrite(STDERR, sprintf("[bridge] %d rule(s) bridged from %s\n", count($rules), $config));
+
+$reflectionProvider = $container->getByType(ReflectionProvider::class);
 
 (new Worker(new Extension(
     identifier: 'marilena/mago-phpstan-bridge',
@@ -64,8 +74,16 @@ fwrite(STDERR, sprintf("[bridge] %d rule(s) bridged from %s\n", count($rules), $
     analyzerPlugins: [
         new PhpstanRulesPlugin(
             $rules,
-            (new ParserFactory())->createForHostVersion(),
-            $container->getByType(ReflectionProvider::class),
+            $parser,
+            $reflectionProvider,
+            FunctionReflectionFactory::fromContainer($container),
+            new TraitUsers($reflectionProvider, static function () use ($container, $paths): array {
+                // The files PHPStan itself would analyse: a trait is analysed only for their classes.
+                $fileFinder = $container->getService('fileFinderAnalyse');
+                \assert($fileFinder instanceof FileFinder);
+
+                return array_values($fileFinder->findFiles($paths)->getFiles());
+            }),
         ),
     ],
 )))->run();

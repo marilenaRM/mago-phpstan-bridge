@@ -9,3 +9,11 @@ rules:
     - MagoPhpstanBridge\Example\Rule\StrictInArrayRule
     - MagoPhpstanBridge\Example\Rule\MutableDateTimeModifyRule
     - MagoPhpstanBridge\Example\Rule\ContainerServiceLookupRule
+    - MagoPhpstanBridge\Example\Rule\ExitInFunctionRule
+    - MagoPhpstanBridge\Example\Rule\DiscardedSprintfRule
+
+services:
+    -
+        class: MagoPhpstanBridge\Example\Visitor\DiscardedResultVisitor
+        tags:
+            - phpstan.parser.richParserNodeVisitor
