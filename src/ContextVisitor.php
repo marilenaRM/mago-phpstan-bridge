@@ -22,11 +22,16 @@ final class ContextVisitor extends NodeVisitorAbstract
 {
     private const BODY_OF = 'magoBridgeBodyOf';
 
+    private const BODY_OF_CLOSURE = 'magoBridgeBodyOfClosure';
+
     /** @var list<array{?string, ?string}> class name, trait name; innermost last */
     private array $classes = [];
 
     /** @var list<Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null> innermost last; a class body pushes null */
     private array $functions = [];
+
+    /** @var list<Node\Expr\Closure|Node\Expr\ArrowFunction|null> the closure or arrow function whose body encloses the node, innermost last; a class body pushes null */
+    private array $anonymousFunctions = [];
 
     /** @var list<Node\Stmt\Trait_> */
     private array $traits = [];
@@ -35,7 +40,7 @@ final class ContextVisitor extends NodeVisitorAbstract
     private ?\Closure $takesMethod = null;
 
     /**
-     * @param \Closure(Node, ?string, ?string, ?string, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null): void     $onNode             node, namespace, class name, trait name, enclosing function
+     * @param \Closure(Node, ?string, ?string, ?string, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null, Node\Expr\Closure|Node\Expr\ArrowFunction|null): void $onNode node, namespace, class name, trait name, enclosing function, enclosing closure or arrow function
      * @param \Closure(Node\Stmt\Class_, ?string, ?string, ?string, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null): ?string $nameAnonymousClass the name PHPStan gives an anonymous class, in the same context
      */
     public function __construct(
@@ -48,7 +53,7 @@ final class ContextVisitor extends NodeVisitorAbstract
     /**
      * A visitor for the statements of $trait, analysed as part of $className.
      *
-     * @param \Closure(Node, ?string, ?string, ?string, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null): void     $onNode
+     * @param \Closure(Node, ?string, ?string, ?string, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null, Node\Expr\Closure|Node\Expr\ArrowFunction|null): void $onNode
      * @param \Closure(Node\Stmt\Class_, ?string, ?string, ?string, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null): ?string $nameAnonymousClass
      * @param \Closure(string): bool                                                                                                     $takesMethod        whether the class takes the named method from the trait
      */
@@ -91,8 +96,13 @@ final class ContextVisitor extends NodeVisitorAbstract
             return NodeVisitor::DONT_TRAVERSE_CHILDREN;
         }
 
+        $bodyOfClosure = $node->getAttribute(self::BODY_OF_CLOSURE);
+        if ($bodyOfClosure instanceof Node\Expr\Closure || $bodyOfClosure instanceof Node\Expr\ArrowFunction) {
+            $this->anonymousFunctions[] = $bodyOfClosure;
+        }
+
         $function = end($this->functions) ?: null;
-        ($this->onNode)($node, $this->namespace, $className, $traitName, $function);
+        ($this->onNode)($node, $this->namespace, $className, $traitName, $function, end($this->anonymousFunctions) ?: null);
 
         if ($node instanceof Node\Stmt\Trait_) {
             $this->traits[] = $node;
@@ -109,6 +119,14 @@ final class ContextVisitor extends NodeVisitorAbstract
                 null,
             ];
             $this->functions[] = null;
+            $this->anonymousFunctions[] = null;
+        }
+
+        // Like PHPStan, a closure's parameters and uses are seen from outside it.
+        if ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction) {
+            foreach ($node instanceof Node\Expr\Closure ? $node->stmts : [$node->expr] as $part) {
+                $part->setAttribute(self::BODY_OF_CLOSURE, $node);
+            }
         }
 
         if ($node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassMethod || $node instanceof Node\PropertyHook) {
@@ -126,6 +144,11 @@ final class ContextVisitor extends NodeVisitorAbstract
         if ($node instanceof Node\Stmt\ClassLike && !$node instanceof Node\Stmt\Trait_) {
             array_pop($this->classes);
             array_pop($this->functions);
+            array_pop($this->anonymousFunctions);
+        }
+
+        if ($node->hasAttribute(self::BODY_OF_CLOSURE)) {
+            array_pop($this->anonymousFunctions);
         }
 
         if ($node->hasAttribute(self::BODY_OF)) {

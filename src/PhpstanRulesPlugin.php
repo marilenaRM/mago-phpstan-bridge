@@ -21,11 +21,13 @@ use MagoPhpstanBridge\Type\TypeMapper;
 use PhpParser\Node;
 use PhpParser\NodeTraverser;
 use PHPStan\Node\ClosureReturnStatementsNode;
+use PHPStan\Node\ExecutionEndNode;
 use PHPStan\Node\FileNode;
 use PHPStan\Node\FunctionReturnStatementsNode;
 use PHPStan\Node\MethodReturnStatementsNode;
 use PHPStan\Node\ReturnStatementsNode;
 use PHPStan\Parser\Parser;
+use PHPStan\Php\PhpVersion;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Rules\LineRuleError;
 use PHPStan\Rules\Rule;
@@ -43,7 +45,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
 
     private readonly TypeMapper $mapper;
 
-    /** Whether a rule listens to the ReturnStatementsNode the bridge builds, which costs reflection. */
+    /** Whether a rule listens to the ReturnStatementsNode or ExecutionEndNode the bridge builds, which costs a flow analysis. */
     private readonly bool $buildsReturnStatements;
 
     /**
@@ -56,13 +58,15 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         private readonly FunctionReflectionFactory $functionReflectionFactory,
         private readonly TraitUsers $traitUsers,
         private readonly ReturnStatementsNodeFactory $returnStatementsNodeFactory,
+        private readonly PhpVersion $phpVersion,
     ) {
         $this->mapper = new TypeMapper();
         $this->buildsReturnStatements = [] !== array_filter(
             $rules,
             static fn (Rule $rule): bool => is_a(MethodReturnStatementsNode::class, $rule->getNodeType(), true)
                 || is_a(FunctionReturnStatementsNode::class, $rule->getNodeType(), true)
-                || is_a(ClosureReturnStatementsNode::class, $rule->getNodeType(), true),
+                || is_a(ClosureReturnStatementsNode::class, $rule->getNodeType(), true)
+                || is_a(ExecutionEndNode::class, $rule->getNodeType(), true),
         );
     }
 
@@ -103,7 +107,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         $ast = $this->parser->parseString($source->contents);
 
         $types = ExpressionTypes::fromAnalysis($context->analysis);
-        $scopeFor = fn (?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function): MagoScope => new MagoScope(
+        $scopeFor = fn (?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function, Node\Expr\Closure|Node\Expr\ArrowFunction|null $anonymousFunction = null): MagoScope => new MagoScope(
             $file,
             $types,
             $this->mapper,
@@ -113,19 +117,26 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             $traitName,
             $function,
             $this->functionReflectionFactory,
+            $this->phpVersion,
+            $anonymousFunction,
         );
-        $onNode = function (Node $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function) use ($context, $source, $scopeFor): void {
-            $this->dispatch($node, $context, $source->contents, $scopeFor($namespace, $className, $traitName, $function));
+        $onNode = function (Node $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function, Node\Expr\Closure|Node\Expr\ArrowFunction|null $anonymousFunction) use ($context, $source, $scopeFor): void {
+            $this->dispatch($node, $context, $source->contents, $scopeFor($namespace, $className, $traitName, $function, $anonymousFunction));
 
             // What PHPStan's ClassMethodHandler, FunctionHandler and ClosureProcessor emit after the body;
             // the order is not a rule's concern. Inside a closure, getFunction() stays the enclosing one.
             if ($this->buildsReturnStatements && ($node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassMethod || $node instanceof Node\Expr\Closure)) {
-                $bodyScope = $scopeFor($namespace, $className, $traitName, $node instanceof Node\Expr\Closure ? $function : $node);
+                $bodyScope = $node instanceof Node\Expr\Closure
+                    ? $scopeFor($namespace, $className, $traitName, $function, $node)
+                    : $scopeFor($namespace, $className, $traitName, $node);
                 try {
-                    $returnStatements = $this->returnStatementsNodeFactory->create($node, $bodyScope);
+                    [$executionEnds, $returnStatements] = $this->returnStatementsNodeFactory->create($node, $bodyScope);
                 } catch (\Throwable $e) {
                     $this->reportUnsupported($context, $node, sprintf('%s could not be built', ReturnStatementsNode::class), $e);
-                    $returnStatements = null;
+                    [$executionEnds, $returnStatements] = [[], null];
+                }
+                foreach ($executionEnds as $executionEnd) {
+                    $this->runRules($executionEnd, $context, $source->contents, $bodyScope);
                 }
                 if (null !== $returnStatements) {
                     $this->runRules($returnStatements, $context, $source->contents, $bodyScope);

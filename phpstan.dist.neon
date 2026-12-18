@@ -31,9 +31,6 @@ parameters:
             identifier: phpstanApi.constructor
             path: src/Node/ReturnStatementsNodeFactory.php
         -
-            identifier: phpstanApi.method
-            path: src/Node/ReturnStatementsNodeFactory.php
-        -
             identifier: phpstanApi.instanceofAssumption
             path: src/Node/ReturnStatementsNodeFactory.php
         # Rules on FileNode need PHPStan's own node; its constructor is not covered by the promise.
@@ -41,3 +38,19 @@ parameters:
             identifier: phpstanApi.constructor
             message: '#PHPStan\\Node\\FileNode#'
             path: src/PhpstanRulesPlugin.php
+        # Rebuilds what PHPStan's statement and expression handlers record; there is no public API for it.
+        -
+            identifier: phpstanApi.constructor
+            path: src/Flow/*
+        -
+            identifier: phpstanApi.method
+            path: src/Flow/*
+        # getPhpVersion() must return PhpVersions, which only PHPStan's scope builds.
+        -
+            identifier: phpstanApi.constructor
+            message: '#PHPStan\\Php\\PhpVersions#'
+            path: src/Scope/MagoScope.php
+        # The example rules tell functions and methods from closures, as third-party rules do.
+        -
+            identifier: phpstanApi.instanceofAssumption
+            path: examples/Rule/*
