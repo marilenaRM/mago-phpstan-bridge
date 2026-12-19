@@ -9,6 +9,9 @@ use PHPStan\Analyser\Scope;
 use PHPStan\Node\ExecutionEndNode;
 use PHPStan\Rules\Rule;
 use PHPStan\Rules\RuleErrorBuilder;
+use PHPStan\Type\MixedType;
+use PHPStan\Type\NeverType;
+use PHPStan\Type\VoidType;
 
 /**
  * Reports where a function, method or closure with a native return type other than void may
@@ -37,7 +40,9 @@ final class MissingReturnRule implements Rule
         if (null === $returnType) {
             return [];
         }
-        if ($returnType->isVoid()->yes() || $returnType->isNull()->yes()) {
+        // As PHPStan's MissingReturnRule: nothing to return when void is accepted, and a
+        // never function that falls through is a different error.
+        if (($returnType->isSuperTypeOf(new VoidType())->yes() && !$returnType instanceof MixedType) || ($returnType instanceof NeverType && $returnType->isExplicit())) {
             return [];
         }
 

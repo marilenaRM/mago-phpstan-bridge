@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 /*
  * Runs the same rules through PHPStan and through Mago + bridge on fixtures/,
- * and diffs the findings as (file, line, identifier) triples.
+ * and diffs the findings by file, line, identifier and message.
  *
  * Usage: php bin/compare.php [dir with phpstan.neon + mago.toml, default fixtures/]
  */
@@ -14,9 +14,10 @@ $fixtures = realpath($argv[1] ?? $root.'/fixtures');
 
 exec(sprintf('cd %s && %s/vendor/bin/phpstan analyse -c phpstan.neon --error-format=json --no-progress 2>/dev/null', escapeshellarg($fixtures), $root), $out);
 $phpstan = [];
-// PHPStan's own rules are not bridged. The fixtures trigger this one on purpose, and it cannot
-// be ignored: example.missingReturn must land on the same lines, which is checked below.
-$ownIdentifiers = ['return.missing'];
+// PHPStan's own rules are not bridged. The fixtures trigger these on purpose, and they cannot
+// be ignored: example.missingReturn must land on the same lines as return.missing, which is
+// checked below.
+$ownIdentifiers = ['return.missing', 'return.never'];
 $own = [];
 $relative = static fn (string $path): string => str_replace(dirname($fixtures, 2).'/', '', (string) realpath($fixtures.'/'.$path) ?: $path);
 foreach (json_decode(implode("\n", $out), true, flags: JSON_THROW_ON_ERROR)['files'] as $file => $data) {
@@ -24,7 +25,7 @@ foreach (json_decode(implode("\n", $out), true, flags: JSON_THROW_ON_ERROR)['fil
     foreach ($data['messages'] as $message) {
         $identifier = $message['identifier'] ?? '?';
         if (\in_array($identifier, $ownIdentifiers, true)) {
-            $own[] = sprintf('%s:%d', $relative($file), $message['line']);
+            $own[$identifier][] = sprintf('%s:%d', $relative($file), $message['line']);
 
             continue;
         }
@@ -44,7 +45,7 @@ foreach (json_decode(implode("\n", $out), true, flags: JSON_THROW_ON_ERROR)['iss
     }
     $span = $issue['annotations'][0]['span'];
     $entry = sprintf('%s:%d %s %s', $relative($span['file_id']['path']), $span['start']['line'], substr($issue['code'], strlen('phpstan-bridge/')), $issue['message']);
-    str_ends_with($issue['code'], '/MagoBridgeUnsupported') ? $unsupported[] = $entry.' '.$issue['message'] : $mago[] = $entry;
+    str_ends_with($issue['code'], '/MagoBridgeUnsupported') ? $unsupported[] = $entry : $mago[] = $entry;
 }
 
 sort($phpstan);
@@ -83,11 +84,12 @@ foreach ($mago as $line) {
         $bridgeMissingReturn[] = $location;
     }
 }
-sort($own);
+$ownMissingReturn = $own['return.missing'] ?? [];
+sort($ownMissingReturn);
 sort($bridgeMissingReturn);
-$ownMismatch = $own !== $bridgeMissingReturn;
+$ownMismatch = $ownMissingReturn !== $bridgeMissingReturn;
 if ($ownMismatch) {
-    printf("  return.missing (PHPStan's own) on %s, example.missingReturn (bridge) on %s\n", implode(', ', $own), implode(', ', $bridgeMissingReturn));
+    printf("  return.missing (PHPStan's own) on %s, example.missingReturn (bridge) on %s\n", implode(', ', $ownMissingReturn), implode(', ', $bridgeMissingReturn));
 }
 
 exit([] === $onlyPhpstan && [] === $onlyMago && [] === $unsupported && !$ownMismatch ? 0 : 1);

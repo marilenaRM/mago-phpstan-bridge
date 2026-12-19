@@ -20,9 +20,11 @@ use PHPStan\Reflection\Php\PhpFunctionFromParserNodeReflection;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Type\Constant\ConstantIntegerType;
 use PHPStan\Type\MixedType;
+use PHPStan\Type\NeverType;
 use PHPStan\Type\ThisType;
 use PHPStan\Type\Type;
 use PHPStan\Type\TypeCombinator;
+use PHPStan\Type\UnionType;
 
 /**
  * The PHPStan Scope a rule receives, answered from Mago's analysis of the file.
@@ -181,6 +183,32 @@ final class MagoScope extends UnsupportedScope
         }
 
         return $name->toString();
+    }
+
+    /**
+     * MutatingScope::getIterableKeyType(): the iterable members of a union, if any.
+     */
+    public function getIterableKeyType(Type $iteratee): Type
+    {
+        return self::iterableMembers($iteratee)->getIterableKeyType();
+    }
+
+    /**
+     * MutatingScope::getIterableValueType(): the iterable members of a union, if any.
+     */
+    public function getIterableValueType(Type $iteratee): Type
+    {
+        return self::iterableMembers($iteratee)->getIterableValueType();
+    }
+
+    private static function iterableMembers(Type $iteratee): Type
+    {
+        if (!$iteratee instanceof UnionType) {
+            return $iteratee;
+        }
+        $filtered = $iteratee->filterTypes(static fn (Type $member): bool => $member->isIterable()->yes());
+
+        return $filtered instanceof NeverType ? $iteratee : $filtered;
     }
 
     public function getType(Expr $node): Type

@@ -635,7 +635,9 @@ final class FlowAnalyser
         return match (true) {
             $var instanceof Expr\PropertyFetch => [[$var->var, false], ...($var->name instanceof Expr ? [[$var->name, false]] : [])],
             $var instanceof Expr\StaticPropertyFetch => $var->class instanceof Expr ? [[$var->class, false]] : [],
-            $var instanceof Expr\ArrayDimFetch => [...$this->assignTarget($var->var), ...(null === $var->dim ? [] : [[$var->dim, false]])],
+            // The array written to is read: $_SESSION['k'] = … accesses a superglobal.
+            $var instanceof Expr\ArrayDimFetch => [...($var->var instanceof Expr\Variable ? [[$var->var, false]] : $this->assignTarget($var->var)), ...(null === $var->dim ? [] : [[$var->dim, false]])],
+            $var instanceof Expr\Variable => $var->name instanceof Expr ? [[$var->name, false]] : [],
             $var instanceof Expr\List_ => array_values(array_filter(array_map(static fn (?Node\ArrayItem $item): ?array => null === $item?->key ? null : [$item->key, false], $var->items))),
             default => [],
         };
@@ -856,10 +858,11 @@ final class FlowAnalyser
         $variant = ParametersAcceptorSelector::selectFromArgs($this->scope, $call->getArgs(), $callee->getVariants(), $callee->getNamedArgumentsVariants());
         $point = SimpleImpurePoint::createFromVariant($callee, $variant, $this->scope, $call->getArgs());
         $impure = null === $point ? [] : [new ImpurePoint($this->scope, $call, $point->getIdentifier(), $point->getDescription(), $point->isCertain(), $point->getSideEffects())];
+        // The throw point follows the method; only termination depends on the call being made.
         $returnsNever = self::returnsExplicitNever($variant);
         $throwPoint = $this->callThrowPoint($callee, $variant, $call, $inThrow, $returnsNever);
 
-        return [$impure, null === $throwPoint ? [] : [$throwPoint], $returnsNever];
+        return [$impure, null === $throwPoint ? [] : [$throwPoint], $returnsNever && !$this->mayShortCircuit($call)];
     }
 
     /**
@@ -1000,6 +1003,14 @@ final class FlowAnalyser
         return $type->hasMethod($name)->yes() ? $type->getMethod($name, new OutOfClassScope()) : null;
     }
 
+    /**
+     * $a?->m() on a nullable $a may not call m() at all: PHPStan types it null|…, not never.
+     */
+    private function mayShortCircuit(Expr\MethodCall|Expr\NullsafeMethodCall|Expr\StaticCall|Expr\FuncCall $call): bool
+    {
+        return $call instanceof Expr\NullsafeMethodCall && TypeCombinator::containsNull($this->scope->getType($call->var));
+    }
+
     private static function returnsExplicitNever(ParametersAcceptor $variant): bool
     {
         $returnType = $variant->getReturnType();
@@ -1027,7 +1038,7 @@ final class FlowAnalyser
                 return false;
             }
 
-            return self::returnsExplicitNever(ParametersAcceptorSelector::selectFromArgs($this->scope, $expr->getArgs(), $callee->getVariants(), $callee->getNamedArgumentsVariants()));
+            return !$this->mayShortCircuit($expr) && self::returnsExplicitNever(ParametersAcceptorSelector::selectFromArgs($this->scope, $expr->getArgs(), $callee->getVariants(), $callee->getNamedArgumentsVariants()));
         }
 
         return false;
