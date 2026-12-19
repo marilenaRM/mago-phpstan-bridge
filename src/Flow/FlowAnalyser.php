@@ -59,6 +59,14 @@ final class FlowAnalyser
     /** @var list<Stmt\Return_> */
     private array $returnsAfterFinally = [];
 
+    /**
+     * The calls walked in this body that never return, by object id, so that an expression
+     * statement does not compute its call a second time.
+     *
+     * @var array<int, true>
+     */
+    private array $neverReturningCalls = [];
+
     /** @var list<Expr\Yield_|Expr\YieldFrom> */
     private array $yields = [];
 
@@ -110,6 +118,7 @@ final class FlowAnalyser
         $this->function = $function;
         $this->returns = [];
         $this->returnsAfterFinally = [];
+        $this->neverReturningCalls = [];
         $this->yields = [];
         $this->executionEnds = [];
         $this->propertyAssigns = [];
@@ -818,6 +827,9 @@ final class FlowAnalyser
             case $expr instanceof Expr\New_:
                 if (!$expr->isFirstClassCallable()) {
                     [$impure, $throw, $terminates] = $this->call($expr, $inThrow);
+                    if ($terminates) {
+                        $this->neverReturningCalls[spl_object_id($expr)] = true;
+                    }
                 }
                 break;
             case $expr instanceof Expr\Throw_:
@@ -1331,8 +1343,9 @@ final class FlowAnalyser
             return $this->isExplicitNever($expr->expr);
         }
 
-        if (($expr instanceof Expr\MethodCall || $expr instanceof Expr\NullsafeMethodCall || $expr instanceof Expr\StaticCall || $expr instanceof Expr\FuncCall) && !$expr->isFirstClassCallable()) {
-            return $this->call($expr, false)[2];
+        if ($expr instanceof Expr\MethodCall || $expr instanceof Expr\NullsafeMethodCall || $expr instanceof Expr\StaticCall || $expr instanceof Expr\FuncCall) {
+            // expressionStatement() walked the expression first, so own() has seen this call.
+            return isset($this->neverReturningCalls[spl_object_id($expr)]);
         }
 
         return false;
