@@ -13,7 +13,7 @@ use PhpParser\Node\Name;
 use PhpParser\Node\PropertyHook;
 use PhpParser\Node\Stmt\ClassMethod;
 use PhpParser\Node\Stmt\Function_;
-use PHPStan\Php\PhpVersion;
+use PHPStan\Node\Expr\TypeExpr;
 use PHPStan\Php\PhpVersions;
 use PHPStan\Reflection\ClassReflection;
 use PHPStan\Reflection\Php\PhpFunctionFromParserNodeReflection;
@@ -53,7 +53,7 @@ final class MagoScope extends UnsupportedScope
         private readonly ?string $traitName,
         private readonly Function_|ClassMethod|PropertyHook|null $function,
         private readonly FunctionReflectionFactory $functionReflectionFactory,
-        private readonly PhpVersion $phpVersion,
+        private readonly Type $phpVersionId,
         private readonly Closure|ArrowFunction|null $anonymousFunction = null,
     ) {
         $this->namespace = '' === $namespace ? null : $namespace;
@@ -77,7 +77,7 @@ final class MagoScope extends UnsupportedScope
      */
     public function getPhpVersion(): PhpVersions
     {
-        return new PhpVersions(new ConstantIntegerType($this->phpVersion->getVersionId()));
+        return new PhpVersions($this->phpVersionId);
     }
 
     public function getFile(): string
@@ -213,6 +213,10 @@ final class MagoScope extends UnsupportedScope
 
     public function getType(Expr $node): Type
     {
+        if ($node instanceof TypeExpr) {
+            return $node->getExprType();
+        }
+
         $type = $this->types->at($node->getStartFilePos(), $node->getEndFilePos() + 1);
 
         if (null === $type) {

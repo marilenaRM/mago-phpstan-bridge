@@ -47,17 +47,18 @@ final readonly class ReturnStatementsNodeFactory
         $flow = $this->flowAnalyser->analyseBody($function, $scope);
         $statementResult = $flow->result->toStatementResult($scope);
         $returns = array_map(static fn ($return): ReturnStatement => new ReturnStatement($scope, $return), $flow->returns);
+        $returnsAfterFinally = array_map(static fn ($return): ReturnStatement => new ReturnStatement($scope, $return), $flow->returnsAfterFinally);
         $impurePoints = [...$flow->result->impurePoints, ...$flow->propertyAssigns];
 
         if ($function instanceof Expr\Closure) {
-            return [$flow->executionEnds, new ClosureReturnStatementsNode($function, $returns, [], $flow->yields, $statementResult, $flow->executionEnds, $impurePoints)];
+            return [$flow->executionEnds, new ClosureReturnStatementsNode($function, $returns, $returnsAfterFinally, $flow->yields, $statementResult, $flow->executionEnds, $impurePoints)];
         }
 
         $yields = array_map(static fn (Expr\Yield_|Expr\YieldFrom $yield): YieldStatement => new YieldStatement($scope, $yield), $flow->yields);
         $reflection = $this->functionReflectionFactory->create($function, $scope);
 
         if ($function instanceof Function_) {
-            return [$flow->executionEnds, new FunctionReturnStatementsNode($function, $returns, [], $yields, $statementResult, $flow->executionEnds, $impurePoints, $reflection)];
+            return [$flow->executionEnds, new FunctionReturnStatementsNode($function, $returns, $returnsAfterFinally, $yields, $statementResult, $flow->executionEnds, $impurePoints, $reflection)];
         }
 
         $classReflection = $scope->getClassReflection();
@@ -65,6 +66,6 @@ final readonly class ReturnStatementsNodeFactory
             return [$flow->executionEnds, null];
         }
 
-        return [$flow->executionEnds, new MethodReturnStatementsNode($function, $returns, [], $yields, $statementResult, $flow->executionEnds, $impurePoints, $classReflection, $reflection)];
+        return [$flow->executionEnds, new MethodReturnStatementsNode($function, $returns, $returnsAfterFinally, $yields, $statementResult, $flow->executionEnds, $impurePoints, $classReflection, $reflection)];
     }
 }

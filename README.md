@@ -48,14 +48,20 @@ handlers:
   calls to a callee that returns an explicit `never`, `if`/`elseif`/`else` (with conditions
   Mago knows are always true or false), `switch` (default case, `break`), loops (a condition
   always true, a `foreach` over a never-empty iterable, `break`/`continue` levels) and
-  `try`/`catch`/`finally`. Statements after one that always terminates are not walked.
+  `try`/`catch`/`finally`. Statements after one that always terminates are not walked, up to
+  a label a `goto` jumps to.
 - **Exit points**, **execution ends** (the last statement of the body, or of each branch of an
-  `if` that ends it) and the **return and yield statements** reached.
-- **Throw points**: `throw`; calls and `new`, from the callee's `@throws`, a `never` return
-  type, PHPStan's dynamic throw type extensions or, with `exceptions.implicitThrows`, an
-  implicit point; iterating a `Traversable`; `yield`, `include`, `eval`; division by zero;
-  a `match` without default whose arms do not cover the subject. `catch` removes the points it
-  handles, as `TryCatchHandler` does.
+  `if` that ends it), the **return and yield statements** reached and the returns whose value
+  is returned after a `finally` block (`getReturnStatementsAfterFinally()`).
+- **Throw points**: `throw`; calls and `new`, from the callee's `@throws` (a conditional one
+  resolved against the arguments), a `never` return type, PHPStan's dynamic throw type
+  extensions or, with `exceptions.implicitThrows`, an implicit point; `$callback()`, from the
+  callable's type or its `__invoke()`; `ReflectionMethod::invoke()`; `ArrayAccess` reads,
+  writes (destructuring included), `isset()` and `unset()`; a property named dynamically (read,
+  written or unset) where property hooks may exist, and writing one the holder does not declare,
+  through `__set()`; iterating a `Traversable`; `yield`, `include`, `eval`; division by zero; a `match`
+  without default whose arms do not cover the subject. A `@throws` tag on a statement replaces
+  its points, and `catch` removes the points it handles, as `TryCatchHandler` does.
 - **Impure points**: calls and `new` with the purity PHPStan's reflection gives them, `echo`,
   `print`, `exit`, `yield`, `include`, `eval`, shell execution, `global`, `static`, superglobals,
   static property access, property assignment and unset.
@@ -63,13 +69,12 @@ handlers:
 Differences from PHPStan. The first ones come from Mago answering types by position, not by flow:
 
 - Every point and statement result carries the body's scope, not the scope at that point.
-- A conditional `@throws` type is not resolved against the arguments, and a callable passed by
-  variable (`$callback()`) counts as an unknown function.
-- `getReturnStatementsAfterFinally()` is empty, and `goto` labels are not followed back.
 - A `while` or `for` condition has one type, at its position. PHPStan also types it before the
   first iteration, so a loop whose condition is true on entry only (`$i = 1; while ($i) { … }`)
   is not seen as running at least once.
-- `PHP_VERSION_ID` guards and a configured PHP version range do not narrow `getPhpVersion()`.
+- `PHP_VERSION_ID` guards do not narrow `getPhpVersion()`; the configured `phpVersion` range does.
+- A closure made from a first-class callable (`$f = $o->run(...)`) keeps no `@throws`: Mago's
+  callable types carry none, so `$f()` only gets the call's implicit throw point.
 - PHPStan takes the method called on a union from the union's first member, so the order of
   the members decides which dynamic throw type extension applies. The order Mago gives is not
   always PHPStan's: on `\DateTime|Other` the bridge and PHPStan can disagree.
@@ -78,13 +83,8 @@ The others are PHPStan handlers the analyser does not redo:
 
 - A closure passed to a parameter that calls it at once (`array_map`, `usort`…): its throw
   and impure points stay in the closure, PHPStan adds them to the call.
-- A `@throws` tag on a statement does not replace that statement's throw points.
-- No throw point for `ArrayAccess` reads (`offsetGet`, `offsetExists`), dynamic property
-  reads or `ReflectionMethod::invoke()`.
-- `goto` is not followed: the statements after a `goto` are taken as unreachable, its label
-  included.
-- `while (false)` keeps the throw and impure points of its body.
-- A property written by `list()` or `[…] =` destructuring gets no property assignment point.
+- No throw or impure point from property hooks (`get`/`set` of a hooked property), and no
+  `TypeError` throw point for a value a typed property may not accept.
 - `switch` and `match` exhaustiveness only counts constant and enum case values.
 
 ## Not supported
@@ -96,13 +96,15 @@ The others are PHPStan handlers the analyser does not redo:
 - `Scope` methods other than `getType`, `getNativeType` (= inferred type: Mago keeps no
   separate native type), `getScopeType`, `getClassReflection`, `getTraitReflection`, `isInClass`, `isInTrait`,
   `getNamespace`, `resolveName`, `getFile`, `getFileDescription`, `getFunction`,
-  `getFunctionType`, `getPhpVersion`, `isInAnonymousFunction`,
+  `getFunctionType`, `getPhpVersion`, `getIterableKeyType`, `getIterableValueType`, `isInAnonymousFunction`,
   `getAnonymousFunctionReturnType` (native return type only). Dependency tracking (`track*Dependency()`) is a no-op: it feeds
   PHPStan's result cache.
 - `getFunction()` inside a property hook: the bridge has no reflection to build it from.
-- Trait method aliases (`use T { foo as bar; }`): PHPStan renames the method it analyses, the bridge does not.
-- Rules must be autoloadable from this repository (see `autoload-dev` in `composer.json`) or
-  from the analysed project's Composer autoloader; the config's `bootstrapFiles` are not run.
+- A trait method's visibility change in a `use` adaptation (`foo as protected`) is not applied
+  to the method node rules receive; an alias (`foo as bar`) is.
+- Rules must be autoloadable from this repository (see `autoload-dev` in `composer.json`), from
+  the analysed project's Composer autoloader or from an autoloader the config's `bootstrapFiles`
+  register.
 - Each worker boots PHPStan's container for reflection and the rule list, which adds to its start-up time.
 
 ## Example rules
@@ -122,6 +124,7 @@ The others are PHPStan handlers the analyser does not redo:
 | `NeverReturnsRule` | the statement result of `ReturnStatementsNode`: `isAlwaysTerminating()` and exit points |
 | `UndeclaredThrowRule` | throw points, explicit and implicit, after `try`/`catch` |
 | `ImpureGetterRule` | impure points of a method body, property writes included |
+| `ReturnAfterFinallyRule` | `getReturnStatementsAfterFinally()`: the returns a `finally` block runs before |
 
 ## Run
 

@@ -26,6 +26,10 @@ parameters:
         -
             identifier: phpstanApi.method
             path: worker.php
+        # The configured PHP version range, which only PHPStan's scope reads; no public API gives it.
+        -
+            identifier: phpstanApi.classConstant
+            path: worker.php
         # Builds the ReturnStatementsNode PHPStan's ClassMethodHandler and FunctionHandler build; there is no public API for it.
         -
             identifier: phpstanApi.constructor
@@ -50,6 +54,16 @@ parameters:
             identifier: phpstanApi.constructor
             message: '#PHPStan\\Php\\PhpVersions#'
             path: src/Scope/MagoScope.php
+        # The flow analyser calls offsetGet() and offsetExists() on a TypeExpr, as PHPStan does; its type is the one it carries.
+        -
+            identifier: phpstanApi.instanceofAssumption
+            message: '#PHPStan\\Node\\Expr\\TypeExpr#'
+            path: src/Scope/MagoScope.php
+        # Callable types need parameters and impure points; PHPStan's TypeNodeResolver builds them the same way.
+        -
+            identifier: phpstanApi.constructor
+            message: '#NativeParameterReflection|SimpleImpurePoint#'
+            path: src/Type/TypeMapper.php
         # The example rules tell functions and methods from closures, as third-party rules do.
         -
             identifier: phpstanApi.instanceofAssumption

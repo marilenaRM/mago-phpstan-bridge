@@ -1,7 +1,16 @@
 parameters:
     level: 0
+    # A range, so that getPhpVersion() is one: property hooks are maybe supported.
+    phpVersion:
+        min: 80300
+        max: 80499
+    featureToggles:
+        checkWholePhpVersionRange: true
     paths:
         - src
+    # Declares a function the analysed code calls; only run, not scanned.
+    bootstrapFiles:
+        - bootstrap.php
     scanDirectories:
         - stubs
 
@@ -17,6 +26,7 @@ rules:
     - MagoPhpstanBridge\Example\Rule\NeverReturnsRule
     - MagoPhpstanBridge\Example\Rule\UndeclaredThrowRule
     - MagoPhpstanBridge\Example\Rule\ImpureGetterRule
+    - MagoPhpstanBridge\Example\Rule\ReturnAfterFinallyRule
 
 services:
     -
