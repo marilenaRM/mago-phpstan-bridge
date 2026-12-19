@@ -90,11 +90,21 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
     public function afterFileAnalysis(AfterFileAnalysisContext $context): void
     {
         $source = $context->analysis->getSourceFile();
+        $file = self::absolutePath($source->path);
+        if (!is_file($file)) {
+            // PHPStan's reflection reads the file from disk: the rules cannot run on it.
+            $context->report(Level::Warning, self::UNSUPPORTED_CODE, Issue::new(
+                sprintf('%s not found from the worker\'s directory %s: if mago.toml is not at the workspace root, set the extension host\'s working-directory to the workspace.', $source->path, getcwd()),
+                new Span(0, 0),
+            ));
+
+            return;
+        }
         $ast = $this->parser->parseString($source->contents);
 
         $types = ExpressionTypes::fromAnalysis($context->analysis);
         $scopeFor = fn (?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function): MagoScope => new MagoScope(
-            $source->path,
+            $file,
             $types,
             $this->mapper,
             $this->reflectionProvider,
@@ -156,7 +166,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         if (\is_string($debugLog) && '' !== $debugLog) {
             file_put_contents($debugLog, sprintf(
                 "%s: %d lookup(s) without a Mago type (of %d typed expressions); unmapped: %s\n",
-                $source->path,
+                $file,
                 $types->getMisses(),
                 $types->count(),
                 json_encode($this->mapper->getUnmapped()),
@@ -236,5 +246,18 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         $start += \strlen($text) - \strlen(ltrim($text));
 
         return new Span($start, max($start, $start + \strlen(trim($text))));
+    }
+
+    /**
+     * PHPStan hands rules absolute paths. Mago sends paths relative to its workspace, which
+     * only resolve when the worker runs there. Joined, not realpath()'d: like PHPStan, links stay.
+     */
+    private static function absolutePath(string $path): string
+    {
+        if (str_starts_with($path, '/') || 1 === preg_match('~^[A-Za-z]:[\\\\/]~', $path)) {
+            return $path;
+        }
+
+        return getcwd().'/'.$path;
     }
 }
