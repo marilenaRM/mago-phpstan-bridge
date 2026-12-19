@@ -6,18 +6,25 @@ namespace MagoPhpstanBridge\Scope;
 
 use MagoPhpstanBridge\Type\TypeMapper;
 use PhpParser\Node\Expr;
+use PhpParser\Node\Expr\ArrowFunction;
+use PhpParser\Node\Expr\Closure;
 use PhpParser\Node\Expr\Variable;
 use PhpParser\Node\Name;
 use PhpParser\Node\PropertyHook;
 use PhpParser\Node\Stmt\ClassMethod;
 use PhpParser\Node\Stmt\Function_;
+use PHPStan\Php\PhpVersion;
+use PHPStan\Php\PhpVersions;
 use PHPStan\Reflection\ClassReflection;
 use PHPStan\Reflection\Php\PhpFunctionFromParserNodeReflection;
 use PHPStan\Reflection\ReflectionProvider;
+use PHPStan\Type\Constant\ConstantIntegerType;
 use PHPStan\Type\MixedType;
+use PHPStan\Type\NeverType;
 use PHPStan\Type\ThisType;
 use PHPStan\Type\Type;
 use PHPStan\Type\TypeCombinator;
+use PHPStan\Type\UnionType;
 
 /**
  * The PHPStan Scope a rule receives, answered from Mago's analysis of the file.
@@ -46,6 +53,8 @@ final class MagoScope extends UnsupportedScope
         private readonly ?string $traitName,
         private readonly Function_|ClassMethod|PropertyHook|null $function,
         private readonly FunctionReflectionFactory $functionReflectionFactory,
+        private readonly PhpVersion $phpVersion,
+        private readonly Closure|ArrowFunction|null $anonymousFunction = null,
     ) {
         $this->namespace = '' === $namespace ? null : $namespace;
         $this->className = '' === $className ? null : $className;
@@ -60,6 +69,15 @@ final class MagoScope extends UnsupportedScope
         $scope->nonNull[spl_object_id($expr)] = true;
 
         return $scope;
+    }
+
+    /**
+     * The PHP version PHPStan is configured for. Unlike PHPStan, a `PHP_VERSION_ID` guard
+     * around the node or a configured version range does not narrow it.
+     */
+    public function getPhpVersion(): PhpVersions
+    {
+        return new PhpVersions(new ConstantIntegerType($this->phpVersion->getVersionId()));
     }
 
     public function getFile(): string
@@ -80,6 +98,29 @@ final class MagoScope extends UnsupportedScope
     public function isInClass(): bool
     {
         return null !== $this->className;
+    }
+
+    /**
+     * Inside a closure or an arrow function's body; its parameters and uses are outside it.
+     */
+    public function isInAnonymousFunction(): bool
+    {
+        return null !== $this->anonymousFunction;
+    }
+
+    /**
+     * The native return type of the closure or arrow function around the node; mixed without
+     * one, where PHPStan infers it from the body.
+     */
+    public function getAnonymousFunctionReturnType(): ?Type
+    {
+        if (null === $this->anonymousFunction) {
+            return null;
+        }
+
+        return null === $this->anonymousFunction->returnType
+            ? new MixedType()
+            : $this->getFunctionType($this->anonymousFunction->returnType, false, false);
     }
 
     public function isInTrait(): bool
@@ -142,6 +183,32 @@ final class MagoScope extends UnsupportedScope
         }
 
         return $name->toString();
+    }
+
+    /**
+     * MutatingScope::getIterableKeyType(): the iterable members of a union, if any.
+     */
+    public function getIterableKeyType(Type $iteratee): Type
+    {
+        return self::iterableMembers($iteratee)->getIterableKeyType();
+    }
+
+    /**
+     * MutatingScope::getIterableValueType(): the iterable members of a union, if any.
+     */
+    public function getIterableValueType(Type $iteratee): Type
+    {
+        return self::iterableMembers($iteratee)->getIterableValueType();
+    }
+
+    private static function iterableMembers(Type $iteratee): Type
+    {
+        if (!$iteratee instanceof UnionType) {
+            return $iteratee;
+        }
+        $filtered = $iteratee->filterTypes(static fn (Type $member): bool => $member->isIterable()->yes());
+
+        return $filtered instanceof NeverType ? $iteratee : $filtered;
     }
 
     public function getType(Expr $node): Type

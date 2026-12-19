@@ -33,33 +33,71 @@ trait as `getTraitReflection()`, and `$this` typed as the class.
 An anonymous class gets the class reflection PHPStan gives it
 (`ReflectionProvider::getAnonymousClassReflection()`).
 
-Two virtual nodes are built:
+Three virtual nodes are built:
 
 - `FileNode`, the whole file, as PHPStan builds it.
-- `ReturnStatementsNode` (`MethodReturnStatementsNode`, `FunctionReturnStatementsNode`,
-  `ClosureReturnStatementsNode`) once a method, function or closure with a body has been handed
-  to the rules. PHPStan fills it from its flow
-  analysis, which Mago does not expose, so the bridge rebuilds only part of it from the syntax:
-  - `getReturnStatements()` and `getYieldStatements()`, closures and nested classes excluded;
-  - `getImpurePoints()`: one for each method, static method and function call whose callee is
-    known, with the purity PHPStan's reflection gives it (a single-variant callee's signature is
-    used, without argument-based selection), plus PHPStan's uncertain point for an unknown
-    instance method. Other impure points (assignments, `echo`, `new`, unknown functions) are
-    missing.
-  - Empty: `getExecutionEnds()`, `getReturnStatementsAfterFinally()`, and the exit points,
-    throw points and end statements of `getStatementResult()`, whose `isAlwaysTerminating()`
-    is always false. A rule relying on them gets wrong answers, not an error.
+- `ExecutionEndNode` and `ReturnStatementsNode` (`MethodReturnStatementsNode`,
+  `FunctionReturnStatementsNode`, `ClosureReturnStatementsNode`), once a method, function or
+  closure with a body has been handed to the rules.
+
+PHPStan fills those two from its flow analysis, which Mago does not expose. `src/Flow/FlowAnalyser.php`
+redoes it from the syntax and Mago's types, following PHPStan's statement and expression
+handlers:
+
+- **Termination** (`isAlwaysTerminating()`): `return`, `throw`, `exit`, `break`/`continue`/`goto`,
+  calls to a callee that returns an explicit `never`, `if`/`elseif`/`else` (with conditions
+  Mago knows are always true or false), `switch` (default case, `break`), loops (a condition
+  always true, a `foreach` over a never-empty iterable, `break`/`continue` levels) and
+  `try`/`catch`/`finally`. Statements after one that always terminates are not walked.
+- **Exit points**, **execution ends** (the last statement of the body, or of each branch of an
+  `if` that ends it) and the **return and yield statements** reached.
+- **Throw points**: `throw`; calls and `new`, from the callee's `@throws`, a `never` return
+  type, PHPStan's dynamic throw type extensions or, with `exceptions.implicitThrows`, an
+  implicit point; iterating a `Traversable`; `yield`, `include`, `eval`; division by zero;
+  a `match` without default whose arms do not cover the subject. `catch` removes the points it
+  handles, as `TryCatchHandler` does.
+- **Impure points**: calls and `new` with the purity PHPStan's reflection gives them, `echo`,
+  `print`, `exit`, `yield`, `include`, `eval`, shell execution, `global`, `static`, superglobals,
+  static property access, property assignment and unset.
+
+Differences from PHPStan. The first ones come from Mago answering types by position, not by flow:
+
+- Every point and statement result carries the body's scope, not the scope at that point.
+- A conditional `@throws` type is not resolved against the arguments, and a callable passed by
+  variable (`$callback()`) counts as an unknown function.
+- `getReturnStatementsAfterFinally()` is empty, and `goto` labels are not followed back.
+- A `while` or `for` condition has one type, at its position. PHPStan also types it before the
+  first iteration, so a loop whose condition is true on entry only (`$i = 1; while ($i) { … }`)
+  is not seen as running at least once.
+- `PHP_VERSION_ID` guards and a configured PHP version range do not narrow `getPhpVersion()`.
+- PHPStan takes the method called on a union from the union's first member, so the order of
+  the members decides which dynamic throw type extension applies. The order Mago gives is not
+  always PHPStan's: on `\DateTime|Other` the bridge and PHPStan can disagree.
+
+The others are PHPStan handlers the analyser does not redo:
+
+- A closure passed to a parameter that calls it at once (`array_map`, `usort`…): its throw
+  and impure points stay in the closure, PHPStan adds them to the call.
+- A `@throws` tag on a statement does not replace that statement's throw points.
+- No throw point for `ArrayAccess` reads (`offsetGet`, `offsetExists`), dynamic property
+  reads or `ReflectionMethod::invoke()`.
+- `goto` is not followed: the statements after a `goto` are taken as unreachable, its label
+  included.
+- `while (false)` keeps the throw and impure points of its body.
+- A property written by `list()` or `[…] =` destructuring gets no property assignment point.
+- `switch` and `match` exhaustiveness only counts constant and enum case values.
 
 ## Not supported
 
-- Virtual nodes other than the two above (`InClassNode`, `InClassMethodNode`,
+- Virtual nodes other than the three above (`InClassNode`, `InClassMethodNode`,
   arrow functions' and property hooks' return statements, `CollectedDataNode`…) and
   therefore collectors: they come from PHPStan's analyser, which does not run here.
 - PHPStan's own rules.
 - `Scope` methods other than `getType`, `getNativeType` (= inferred type: Mago keeps no
   separate native type), `getScopeType`, `getClassReflection`, `getTraitReflection`, `isInClass`, `isInTrait`,
   `getNamespace`, `resolveName`, `getFile`, `getFileDescription`, `getFunction`,
-  `getFunctionType`. Dependency tracking (`track*Dependency()`) is a no-op: it feeds
+  `getFunctionType`, `getPhpVersion`, `isInAnonymousFunction`,
+  `getAnonymousFunctionReturnType` (native return type only). Dependency tracking (`track*Dependency()`) is a no-op: it feeds
   PHPStan's result cache.
 - `getFunction()` inside a property hook: the bridge has no reflection to build it from.
 - Trait method aliases (`use T { foo as bar; }`): PHPStan renames the method it analyses, the bridge does not.
@@ -69,7 +107,7 @@ Two virtual nodes are built:
 
 ## Example rules
 
-`examples/Rule/` holds seven rules, each exercising a different part of the bridge:
+`examples/Rule/` holds eleven rules, each exercising a different part of the bridge:
 
 | Rule | Exercises |
 | :--- | :--- |
@@ -80,6 +118,10 @@ Two virtual nodes are built:
 | `DiscardedSprintfRule` | parser visitors: reads an attribute set by `examples/Visitor/DiscardedResultVisitor`, a `phpstan.parser.richParserNodeVisitor` service |
 | `MissingStrictTypesRule` | the `FileNode` virtual node |
 | `UnclosedOutputBufferRule` | the `ReturnStatementsNode` virtual node: impure points of function, method and closure bodies |
+| `MissingReturnRule` | `ExecutionEndNode`: where a body may end, and whether it terminates there; `bin/compare.php` checks it lands on the lines of PHPStan's own `return.missing` |
+| `NeverReturnsRule` | the statement result of `ReturnStatementsNode`: `isAlwaysTerminating()` and exit points |
+| `UndeclaredThrowRule` | throw points, explicit and implicit, after `try`/`catch` |
+| `ImpureGetterRule` | impure points of a method body, property writes included |
 
 ## Run
 
@@ -89,8 +131,8 @@ composer qa        # PHPStan on the bridge, then the parity check
 ```
 
 `composer parity` (`bin/compare.php fixtures`) runs PHPStan and Mago + bridge on `fixtures/`, with
-the rules of `fixtures/phpstan.neon`, and fails unless both report the same
-`(file, line, identifier)` triples.
+the rules of `fixtures/phpstan.neon`, and fails unless both report the same findings: same file,
+line, identifier and message.
 
 The worker is wired as a Mago extension host in `fixtures/mago.toml`; `MAGO_PHPSTAN_CONFIG`
 names the PHPStan config whose `rules:` it runs.

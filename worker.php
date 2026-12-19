@@ -16,6 +16,7 @@ declare(strict_types=1);
 use Composer\Autoload\ClassLoader;
 use Mago\Sdk\Extension;
 use Mago\Sdk\Worker;
+use MagoPhpstanBridge\Flow\FlowAnalyser;
 use MagoPhpstanBridge\Node\ReturnStatementsNodeFactory;
 use MagoPhpstanBridge\PhpstanRulesPlugin;
 use MagoPhpstanBridge\Scope\FunctionReflectionFactory;
@@ -23,11 +24,13 @@ use MagoPhpstanBridge\TraitUsers;
 use PHPStan\DependencyInjection\ContainerFactory;
 use PHPStan\File\FileFinder;
 use PHPStan\Node\ClosureReturnStatementsNode;
+use PHPStan\Node\ExecutionEndNode;
 use PHPStan\Node\FileNode;
 use PHPStan\Node\FunctionReturnStatementsNode;
 use PHPStan\Node\MethodReturnStatementsNode;
 use PHPStan\Node\ReturnStatementsNode;
 use PHPStan\Parser\Parser;
+use PHPStan\Php\PhpVersion;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Rules\Rule;
 
@@ -79,7 +82,7 @@ foreach ($container->getServicesByTag('phpstan.rules.rule') as $rule) {
     // Virtual nodes (InClassNode, CollectedDataNode...) are produced by PHPStan's
     // NodeScopeResolver, which does not run here; the bridge builds only these.
     $nodeType = $rule->getNodeType();
-    if (str_starts_with($nodeType, 'PHPStan\\Node\\') && !\in_array($nodeType, [FileNode::class, ReturnStatementsNode::class, FunctionReturnStatementsNode::class, MethodReturnStatementsNode::class, ClosureReturnStatementsNode::class], true)) {
+    if (str_starts_with($nodeType, 'PHPStan\\Node\\') && !\in_array($nodeType, [FileNode::class, ExecutionEndNode::class, ReturnStatementsNode::class, FunctionReturnStatementsNode::class, MethodReturnStatementsNode::class, ClosureReturnStatementsNode::class], true)) {
         fwrite(STDERR, sprintf("[bridge] skipped %s: virtual node %s is not supported\n", $rule::class, $nodeType));
 
         continue;
@@ -115,7 +118,8 @@ $functionReflectionFactory = FunctionReflectionFactory::fromContainer($container
 
                 return array_values($fileFinder->findFiles($paths)->getFiles());
             }),
-            new ReturnStatementsNodeFactory($reflectionProvider, $functionReflectionFactory),
+            new ReturnStatementsNodeFactory(FlowAnalyser::fromContainer($container), $functionReflectionFactory),
+            $container->getByType(PhpVersion::class),
         ),
     ],
 )))->run();

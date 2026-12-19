@@ -18,7 +18,9 @@ final class Other
 
 final class DateTimeCases
 {
-    public function run(\DateTime $date, ?\DateTime $maybe, AppDateTime $sub, \DateTimeImmutable $immutable, \DateTime|Other $either, $untyped): void
+    // `Other|\DateTime`, not `\DateTime|Other`: a method on a union is taken from its first
+    // member, and Mago does not keep the declared order (see the README's limits).
+    public function run(\DateTime $date, ?\DateTime $maybe, AppDateTime $sub, \DateTimeImmutable $immutable, Other|\DateTime $either, $untyped): void
     {
         $date->modify('+1 day');      // reported
         $maybe?->modify('+1 day');    // reported: nullsafe calls reach MethodCall rules
