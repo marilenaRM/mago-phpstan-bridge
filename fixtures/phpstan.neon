@@ -13,6 +13,10 @@ rules:
     - MagoPhpstanBridge\Example\Rule\DiscardedSprintfRule
     - MagoPhpstanBridge\Example\Rule\MissingStrictTypesRule
     - MagoPhpstanBridge\Example\Rule\UnclosedOutputBufferRule
+    - MagoPhpstanBridge\Example\Rule\MissingReturnRule
+    - MagoPhpstanBridge\Example\Rule\NeverReturnsRule
+    - MagoPhpstanBridge\Example\Rule\UndeclaredThrowRule
+    - MagoPhpstanBridge\Example\Rule\ImpureGetterRule
 
 services:
     -
