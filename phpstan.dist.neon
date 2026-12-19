@@ -9,3 +9,35 @@ parameters:
         -
             identifier: phpstanApi.interface
             path: src/Scope/UnsupportedScope.php
+        # Builds getFunction()'s reflection as PHPStan's own handlers do; there is no public API for it.
+        -
+            identifier: phpstanApi.method
+            path: src/Scope/FunctionReflectionFactory.php
+        -
+            identifier: phpstanApi.constructor
+            path: src/Scope/FunctionReflectionFactory.php
+        -
+            identifier: phpstanApi.classConstant
+            path: src/Scope/FunctionReflectionFactory.php
+        # The files PHPStan would analyse, which decide the classes a trait is analysed for; no public API lists them.
+        -
+            identifier: phpstanApi.class
+            path: worker.php
+        -
+            identifier: phpstanApi.method
+            path: worker.php
+        # Builds the ReturnStatementsNode PHPStan's ClassMethodHandler and FunctionHandler build; there is no public API for it.
+        -
+            identifier: phpstanApi.constructor
+            path: src/Node/ReturnStatementsNodeFactory.php
+        -
+            identifier: phpstanApi.method
+            path: src/Node/ReturnStatementsNodeFactory.php
+        -
+            identifier: phpstanApi.instanceofAssumption
+            path: src/Node/ReturnStatementsNodeFactory.php
+        # Rules on FileNode need PHPStan's own node; its constructor is not covered by the promise.
+        -
+            identifier: phpstanApi.constructor
+            message: '#PHPStan\\Node\\FileNode#'
+            path: src/PhpstanRulesPlugin.php

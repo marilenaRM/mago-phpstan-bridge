@@ -13,14 +13,19 @@ use Mago\Sdk\Analyzer\PluginRegistry;
 use Mago\Sdk\Reporting\Issue;
 use Mago\Sdk\Reporting\Level;
 use Mago\Sdk\Span;
+use MagoPhpstanBridge\Node\ReturnStatementsNodeFactory;
 use MagoPhpstanBridge\Scope\ExpressionTypes;
+use MagoPhpstanBridge\Scope\FunctionReflectionFactory;
 use MagoPhpstanBridge\Scope\MagoScope;
 use MagoPhpstanBridge\Type\TypeMapper;
 use PhpParser\Node;
 use PhpParser\NodeTraverser;
-use PhpParser\NodeVisitor\NameResolver;
-use PhpParser\NodeVisitorAbstract;
-use PhpParser\Parser;
+use PHPStan\Node\ClosureReturnStatementsNode;
+use PHPStan\Node\FileNode;
+use PHPStan\Node\FunctionReturnStatementsNode;
+use PHPStan\Node\MethodReturnStatementsNode;
+use PHPStan\Node\ReturnStatementsNode;
+use PHPStan\Parser\Parser;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Rules\LineRuleError;
 use PHPStan\Rules\Rule;
@@ -28,14 +33,18 @@ use PHPStan\Rules\Rule;
 /**
  * Runs PHPStan rules on every file Mago analyses, after Mago has inferred its types.
  *
- * The file is re-parsed with nikic/php-parser so rules get the AST they were written
- * for; each expression's type is looked up in Mago's results by byte span.
+ * The file is re-parsed with PHPStan's own parser, so rules get the AST they were written
+ * for: names resolved and every parser visitor run, the extensions' included. Each
+ * expression's type is looked up in Mago's results by byte span.
  */
 final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
 {
     public const UNSUPPORTED_CODE = 'MagoBridgeUnsupported';
 
     private readonly TypeMapper $mapper;
+
+    /** Whether a rule listens to the ReturnStatementsNode the bridge builds, which costs reflection. */
+    private readonly bool $buildsReturnStatements;
 
     /**
      * @param list<Rule<Node>> $rules
@@ -44,8 +53,17 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         private readonly array $rules,
         private readonly Parser $parser,
         private readonly ReflectionProvider $reflectionProvider,
+        private readonly FunctionReflectionFactory $functionReflectionFactory,
+        private readonly TraitUsers $traitUsers,
+        private readonly ReturnStatementsNodeFactory $returnStatementsNodeFactory,
     ) {
         $this->mapper = new TypeMapper();
+        $this->buildsReturnStatements = [] !== array_filter(
+            $rules,
+            static fn (Rule $rule): bool => is_a(MethodReturnStatementsNode::class, $rule->getNodeType(), true)
+                || is_a(FunctionReturnStatementsNode::class, $rule->getNodeType(), true)
+                || is_a(ClosureReturnStatementsNode::class, $rule->getNodeType(), true),
+        );
     }
 
     public function getDefinition(): PluginDefinition
@@ -72,69 +90,83 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
     public function afterFileAnalysis(AfterFileAnalysisContext $context): void
     {
         $source = $context->analysis->getSourceFile();
-        $ast = $this->parser->parse($source->contents) ?? [];
+        $file = self::absolutePath($source->path);
+        if (!is_file($file)) {
+            // PHPStan's reflection reads the file from disk: the rules cannot run on it.
+            $context->report(Level::Warning, self::UNSUPPORTED_CODE, Issue::new(
+                sprintf('%s not found from the worker\'s directory %s: if mago.toml is not at the workspace root, set the extension host\'s working-directory to the workspace.', $source->path, getcwd()),
+                new Span(0, 0),
+            ));
+
+            return;
+        }
+        $ast = $this->parser->parseString($source->contents);
 
         $types = ExpressionTypes::fromAnalysis($context->analysis);
-        $onNode = function (Node $node, ?string $namespace, ?string $className, bool $inTrait) use ($context, $source, $types): void {
-            $this->dispatch($node, $context, $source->contents, new MagoScope(
-                $source->path,
-                $types,
-                $this->mapper,
-                $this->reflectionProvider,
-                $namespace,
-                $className,
-                $inTrait,
-            ));
+        $scopeFor = fn (?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function): MagoScope => new MagoScope(
+            $file,
+            $types,
+            $this->mapper,
+            $this->reflectionProvider,
+            $namespace,
+            $className,
+            $traitName,
+            $function,
+            $this->functionReflectionFactory,
+        );
+        $onNode = function (Node $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function) use ($context, $source, $scopeFor): void {
+            $this->dispatch($node, $context, $source->contents, $scopeFor($namespace, $className, $traitName, $function));
+
+            // What PHPStan's ClassMethodHandler, FunctionHandler and ClosureProcessor emit after the body;
+            // the order is not a rule's concern. Inside a closure, getFunction() stays the enclosing one.
+            if ($this->buildsReturnStatements && ($node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassMethod || $node instanceof Node\Expr\Closure)) {
+                $bodyScope = $scopeFor($namespace, $className, $traitName, $node instanceof Node\Expr\Closure ? $function : $node);
+                try {
+                    $returnStatements = $this->returnStatementsNodeFactory->create($node, $bodyScope);
+                } catch (\Throwable $e) {
+                    $this->reportUnsupported($context, $node, sprintf('%s could not be built', ReturnStatementsNode::class), $e);
+                    $returnStatements = null;
+                }
+                if (null !== $returnStatements) {
+                    $this->runRules($returnStatements, $context, $source->contents, $bodyScope);
+                }
+            }
         };
-
-        // Tracks the namespace and class around each node, which PHPStan's Scope exposes.
-        $dispatcher = new class($onNode) extends NodeVisitorAbstract {
-            private ?string $namespace = null;
-            /** @var list<array{?string, bool}> class name (null when anonymous), is trait */
-            private array $classes = [];
-
-            /**
-             * @param \Closure(Node, ?string, ?string, bool): void $onNode
-             */
-            public function __construct(private readonly \Closure $onNode)
-            {
-            }
-
-            public function enterNode(Node $node): null
-            {
-                if ($node instanceof Node\Stmt\Namespace_) {
-                    $this->namespace = $node->name?->toString();
-                }
-
-                [$className, $inTrait] = end($this->classes) ?: [null, false];
-                ($this->onNode)($node, $this->namespace, $className, $inTrait);
-
-                if ($node instanceof Node\Stmt\ClassLike) {
-                    $this->classes[] = [$node->namespacedName?->toString(), $node instanceof Node\Stmt\Trait_];
-                }
-
-                return null;
-            }
-
-            public function leaveNode(Node $node): null
-            {
-                if ($node instanceof Node\Stmt\ClassLike) {
-                    array_pop($this->classes);
-                }
-
+        $nameAnonymousClass = function (Node\Stmt\Class_ $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function) use ($scopeFor): ?string {
+            try {
+                return $this->reflectionProvider->getAnonymousClassReflection($node, $scopeFor($namespace, $className, $traitName, $function))->getName();
+            } catch (\Throwable) {
+                // Without it the class body has no class reflection, as before PHPStan named it.
                 return null;
             }
         };
 
-        $traverser = new NodeTraverser(new NameResolver(), $dispatcher);
-        $traverser->traverse($ast);
+        // Rules on PHPStan's FileNode get the whole file as one node.
+        $this->runRules(new FileNode($ast), $context, $source->contents, $scopeFor(null, null, null, null));
+
+        $visitor = new ContextVisitor($onNode, $nameAnonymousClass);
+        (new NodeTraverser($visitor))->traverse($ast);
+
+        // Like PHPStan's TraitUseHandler: a trait's body is analysed once per analysed class
+        // that uses it, in that class's context, and never on its own.
+        foreach ($visitor->getTraits() as $trait) {
+            $traitName = $trait->namespacedName?->toString();
+            if (null === $traitName) {
+                continue;
+            }
+
+            foreach ($this->traitUsers->usingClasses($context->codebase, $traitName) as $className) {
+                $takesMethod = fn (string $method): bool => $this->traitUsers->takesMethodFromTrait($className, $traitName, $method);
+                (new NodeTraverser(ContextVisitor::inTrait($onNode, $nameAnonymousClass, $traitName, $className, $takesMethod)))->traverse($trait->stmts);
+            }
+        }
 
         // Mago keeps worker stderr only for failures, so diagnostics go to a file.
         $debugLog = getenv('MAGO_PHPSTAN_BRIDGE_DEBUG');
         if (\is_string($debugLog) && '' !== $debugLog) {
             file_put_contents($debugLog, sprintf(
                 "%s: %d lookup(s) without a Mago type (of %d typed expressions); unmapped: %s\n",
-                $source->path,
+                $file,
                 $types->getMisses(),
                 $types->count(),
                 json_encode($this->mapper->getUnmapped()),
@@ -172,10 +204,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             try {
                 $errors = $rule->processNode($node, $scope);
             } catch (\Throwable $e) {
-                $context->report(Level::Warning, self::UNSUPPORTED_CODE, Issue::new(
-                    sprintf('%s could not run: %s', $rule::class, $e->getMessage()),
-                    new Span($node->getStartFilePos(), $node->getEndFilePos() + 1),
-                ));
+                $this->reportUnsupported($context, $node, sprintf('%s could not run', $rule::class), $e);
 
                 continue;
             }
@@ -188,6 +217,14 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
                 $context->report(Level::Error, $error->getIdentifier(), Issue::new($error->getMessage(), $span));
             }
         }
+    }
+
+    private function reportUnsupported(AfterFileAnalysisContext $context, Node $node, string $what, \Throwable $e): void
+    {
+        $context->report(Level::Warning, self::UNSUPPORTED_CODE, Issue::new(
+            sprintf('%s: %s', $what, $e->getMessage()),
+            new Span($node->getStartFilePos(), $node->getEndFilePos() + 1),
+        ));
     }
 
     /**
@@ -209,5 +246,18 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         $start += \strlen($text) - \strlen(ltrim($text));
 
         return new Span($start, max($start, $start + \strlen(trim($text))));
+    }
+
+    /**
+     * PHPStan hands rules absolute paths. Mago sends paths relative to its workspace, which
+     * only resolve when the worker runs there. Joined, not realpath()'d: like PHPStan, links stay.
+     */
+    private static function absolutePath(string $path): string
+    {
+        if (str_starts_with($path, '/') || 1 === preg_match('~^[A-Za-z]:[\\\\/]~', $path)) {
+            return $path;
+        }
+
+        return getcwd().'/'.$path;
     }
 }

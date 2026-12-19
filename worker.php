@@ -7,17 +7,32 @@ declare(strict_types=1);
  * rules and class reflection, not its analyser) and serves the rules to Mago.
  *
  * MAGO_PHPSTAN_CONFIG: path to the PHPStan config listing the rules to run.
+ *
+ * The worker runs in the analysed project's root, as PHPStan's CLI does: Mago sends file
+ * paths relative to its workspace, and starts workers in the configuration file's directory
+ * unless the extension host's `working-directory` says otherwise.
  */
 
+use Composer\Autoload\ClassLoader;
 use Mago\Sdk\Extension;
 use Mago\Sdk\Worker;
+use MagoPhpstanBridge\Node\ReturnStatementsNodeFactory;
 use MagoPhpstanBridge\PhpstanRulesPlugin;
-use PhpParser\ParserFactory;
+use MagoPhpstanBridge\Scope\FunctionReflectionFactory;
+use MagoPhpstanBridge\TraitUsers;
 use PHPStan\DependencyInjection\ContainerFactory;
+use PHPStan\File\FileFinder;
+use PHPStan\Node\ClosureReturnStatementsNode;
+use PHPStan\Node\FileNode;
+use PHPStan\Node\FunctionReturnStatementsNode;
+use PHPStan\Node\MethodReturnStatementsNode;
+use PHPStan\Node\ReturnStatementsNode;
+use PHPStan\Parser\Parser;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Rules\Rule;
 
-require __DIR__.'/vendor/autoload.php';
+$bridgeLoader = require __DIR__.'/vendor/autoload.php';
+\assert($bridgeLoader instanceof ClassLoader);
 
 $config = getenv('MAGO_PHPSTAN_CONFIG');
 $config = is_string($config) ? realpath($config) : false;
@@ -26,13 +41,30 @@ if (false === $config || false === $cwd) {
     throw new RuntimeException('MAGO_PHPSTAN_CONFIG must name a PHPStan config file.');
 }
 
+// Like PHPStan's CLI: the analysed project's classes become autoloadable (rules and their
+// services may need them at run time), and the bridge's own loader is put back in front.
+$composerJson = getenv('COMPOSER');
+$composerJson = $cwd.'/'.basename(trim(is_string($composerJson) ? $composerJson : 'composer.json'));
+$composer = is_file($composerJson) ? json_decode((string) file_get_contents($composerJson), true) : null;
+$vendorDir = \is_array($composer) && \is_array($composer['config'] ?? null) && \is_string($composer['config']['vendor-dir'] ?? null) ? $composer['config']['vendor-dir'] : 'vendor';
+$vendorDir = $cwd.'/'.trim($vendorDir, '/');
+$projectPaths = [];
+if (is_file($vendorDir.'/autoload.php') && realpath($vendorDir) !== realpath(__DIR__.'/vendor')) {
+    $bridgeLoader->unregister();
+    require_once $vendorDir.'/autoload.php';
+    $bridgeLoader->register(true);
+    if (is_array($composer)) {
+        $projectPaths[] = $cwd;
+    }
+}
+
 $tmp = sys_get_temp_dir().'/mago-phpstan-bridge';
 $factory = new ContainerFactory($cwd);
 // Reflection must know the classes declared in the analysed files: build once to
 // read the config's `paths`, then again with them, as PHPStan's CLI does.
 /** @var list<string> $paths */
-$paths = $factory->create($tmp, [$config], [])->getParameter('paths');
-$container = $factory->create($tmp, [$config], $paths, analysedPathsFromConfig: $paths);
+$paths = $factory->create($tmp, [$config], [], $projectPaths)->getParameter('paths');
+$container = $factory->create($tmp, [$config], $paths, $projectPaths, analysedPathsFromConfig: $paths);
 ContainerFactory::postInitializeContainer($container);
 
 $rules = [];
@@ -44,10 +76,11 @@ foreach ($container->getServicesByTag('phpstan.rules.rule') as $rule) {
         continue;
     }
 
-    // Virtual nodes (InClassNode, FileNode, CollectedDataNode...) are produced by
-    // PHPStan's NodeScopeResolver, which does not run here.
-    if (str_starts_with($rule->getNodeType(), 'PHPStan\\Node\\')) {
-        fwrite(STDERR, sprintf("[bridge] skipped %s: virtual node %s is not supported\n", $rule::class, $rule->getNodeType()));
+    // Virtual nodes (InClassNode, CollectedDataNode...) are produced by PHPStan's
+    // NodeScopeResolver, which does not run here; the bridge builds only these.
+    $nodeType = $rule->getNodeType();
+    if (str_starts_with($nodeType, 'PHPStan\\Node\\') && !\in_array($nodeType, [FileNode::class, ReturnStatementsNode::class, FunctionReturnStatementsNode::class, MethodReturnStatementsNode::class, ClosureReturnStatementsNode::class], true)) {
+        fwrite(STDERR, sprintf("[bridge] skipped %s: virtual node %s is not supported\n", $rule::class, $nodeType));
 
         continue;
     }
@@ -55,7 +88,15 @@ foreach ($container->getServicesByTag('phpstan.rules.rule') as $rule) {
     $rules[] = $rule;
 }
 
+// The parser PHPStan analyses with, minus its cache: it runs the extensions'
+// richParserNodeVisitor services, which rules may rely on.
+$parser = $container->getService('currentPhpVersionRichParser');
+\assert($parser instanceof Parser);
+
 fwrite(STDERR, sprintf("[bridge] %d rule(s) bridged from %s\n", count($rules), $config));
+
+$reflectionProvider = $container->getByType(ReflectionProvider::class);
+$functionReflectionFactory = FunctionReflectionFactory::fromContainer($container);
 
 (new Worker(new Extension(
     identifier: 'marilena/mago-phpstan-bridge',
@@ -64,8 +105,17 @@ fwrite(STDERR, sprintf("[bridge] %d rule(s) bridged from %s\n", count($rules), $
     analyzerPlugins: [
         new PhpstanRulesPlugin(
             $rules,
-            (new ParserFactory())->createForHostVersion(),
-            $container->getByType(ReflectionProvider::class),
+            $parser,
+            $reflectionProvider,
+            $functionReflectionFactory,
+            new TraitUsers($reflectionProvider, static function () use ($container, $paths): array {
+                // The files PHPStan itself would analyse: a trait is analysed only for their classes.
+                $fileFinder = $container->getService('fileFinderAnalyse');
+                \assert($fileFinder instanceof FileFinder);
+
+                return array_values($fileFinder->findFiles($paths)->getFiles());
+            }),
+            new ReturnStatementsNodeFactory($reflectionProvider, $functionReflectionFactory),
         ),
     ],
 )))->run();

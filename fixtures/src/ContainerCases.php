@@ -40,3 +40,30 @@ final class ChainContainer implements ContainerInterface
         return $this->inner->has($id);
     }
 }
+
+final class CountedLookup
+{
+    public function find(\Countable&ContainerInterface $services): mixed
+    {
+        return $services->get('app.mailer'); // reported: the intersection is a container
+    }
+}
+
+function containerFactory(ContainerInterface $inner): ContainerInterface
+{
+    return new class($inner) implements ContainerInterface {
+        public function __construct(private ContainerInterface $inner)
+        {
+        }
+
+        public function get(string $id): mixed
+        {
+            return $this->inner->get('fallback'); // not reported: inside a container, anonymous
+        }
+
+        public function has(string $id): bool
+        {
+            return $this->inner->has($id);
+        }
+    };
+}
