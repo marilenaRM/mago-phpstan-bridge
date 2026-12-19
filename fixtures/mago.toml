@@ -1,0 +1,14 @@
+php-version = "8.3"
+
+[source]
+paths = ["src"]
+includes = ["stubs"]
+
+[analyzer]
+disable-default-plugins = true
+plugins = ["phpstan-bridge"]
+
+[extension-hosts.phpstan]
+command = ["php", "../worker.php"]
+workers = 1
+environment = { MAGO_PHPSTAN_CONFIG = "phpstan.neon" }

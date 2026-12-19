@@ -1,0 +1,11 @@
+parameters:
+    level: 0
+    paths:
+        - src
+    scanDirectories:
+        - stubs
+
+rules:
+    - MagoPhpstanBridge\Example\Rule\StrictInArrayRule
+    - MagoPhpstanBridge\Example\Rule\MutableDateTimeModifyRule
+    - MagoPhpstanBridge\Example\Rule\ContainerServiceLookupRule

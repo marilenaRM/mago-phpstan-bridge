@@ -1,0 +1,56 @@
+<?php
+
+declare(strict_types=1);
+
+/*
+ * Runs the same rules through PHPStan and through Mago + bridge on fixtures/,
+ * and diffs the findings as (file, line, identifier) triples.
+ *
+ * Usage: php bin/compare.php [dir with phpstan.neon + mago.toml, default fixtures/]
+ */
+
+$root = dirname(__DIR__);
+$fixtures = realpath($argv[1] ?? $root.'/fixtures');
+
+exec(sprintf('cd %s && %s/vendor/bin/phpstan analyse -c phpstan.neon --error-format=json --no-progress 2>/dev/null', escapeshellarg($fixtures), $root), $out);
+$phpstan = [];
+$relative = static fn (string $path): string => str_replace(dirname($fixtures, 2).'/', '', (string) realpath($fixtures.'/'.$path) ?: $path);
+foreach (json_decode(implode("\n", $out), true, flags: JSON_THROW_ON_ERROR)['files'] as $file => $data) {
+    $file = preg_replace('/ \(in context of .*\)$/', '', $file);
+    foreach ($data['messages'] as $message) {
+        $phpstan[] = sprintf('%s:%d %s', $relative($file), $message['line'], $message['identifier'] ?? '?');
+    }
+}
+
+$out = [];
+$start = hrtime(true);
+exec(sprintf('cd %s && %s/vendor/bin/mago --config mago.toml analyze --reporting-format=json 2>/dev/null', escapeshellarg($fixtures), $root), $out);
+$magoMs = (hrtime(true) - $start) / 1e6;
+$mago = [];
+$unsupported = [];
+foreach (json_decode(implode("\n", $out), true, flags: JSON_THROW_ON_ERROR)['issues'] as $issue) {
+    if (!str_starts_with($issue['code'], 'phpstan-bridge/')) {
+        continue;
+    }
+    $span = $issue['annotations'][0]['span'];
+    $entry = sprintf('%s:%d %s', $relative($span['file_id']['path']), $span['start']['line'], substr($issue['code'], strlen('phpstan-bridge/')));
+    str_ends_with($issue['code'], '/MagoBridgeUnsupported') ? $unsupported[] = $entry.' '.$issue['message'] : $mago[] = $entry;
+}
+
+sort($phpstan);
+sort($mago);
+$onlyPhpstan = array_diff($phpstan, $mago);
+$onlyMago = array_diff($mago, $phpstan);
+
+printf("PHPStan: %d  Mago+bridge: %d  identical: %d  (mago run %.0f ms)\n", count($phpstan), count($mago), count(array_intersect($phpstan, $mago)), $magoMs);
+foreach ($onlyPhpstan as $line) {
+    echo "  only PHPStan: $line\n";
+}
+foreach ($onlyMago as $line) {
+    echo "  only Mago:    $line\n";
+}
+foreach ($unsupported as $line) {
+    echo "  unsupported:  $line\n";
+}
+
+exit([] === $onlyPhpstan && [] === $onlyMago && [] === $unsupported ? 0 : 1);

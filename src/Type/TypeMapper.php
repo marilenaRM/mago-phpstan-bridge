@@ -1,0 +1,197 @@
+<?php
+
+declare(strict_types=1);
+
+namespace MagoPhpstanBridge\Type;
+
+use Mago\Sdk\Analyzer\Type as MagoType;
+use Mago\Sdk\Analyzer\Type\AnyObjectType;
+use Mago\Sdk\Analyzer\Type\ArrayKey;
+use Mago\Sdk\Analyzer\Type\ArrayKeyKind;
+use Mago\Sdk\Analyzer\Type\AtomicType;
+use Mago\Sdk\Analyzer\Type\ClassLikeStringType;
+use Mago\Sdk\Analyzer\Type\EnumType;
+use Mago\Sdk\Analyzer\Type\FloatType as MagoFloatType;
+use Mago\Sdk\Analyzer\Type\FloatTypeKind;
+use Mago\Sdk\Analyzer\Type\IntegerType as MagoIntegerType;
+use Mago\Sdk\Analyzer\Type\IntegerTypeKind;
+use Mago\Sdk\Analyzer\Type\KeyedArrayType;
+use Mago\Sdk\Analyzer\Type\ListType;
+use Mago\Sdk\Analyzer\Type\MixedType as MagoMixedType;
+use Mago\Sdk\Analyzer\Type\NamedObjectType;
+use Mago\Sdk\Analyzer\Type\ScalarType;
+use Mago\Sdk\Analyzer\Type\ScalarTypeKind;
+use Mago\Sdk\Analyzer\Type\SimpleAtomicType;
+use Mago\Sdk\Analyzer\Type\SimpleAtomicTypeKind;
+use Mago\Sdk\Analyzer\Type\StringLiteralKind;
+use Mago\Sdk\Analyzer\Type\StringType as MagoStringType;
+use PHPStan\Type\Accessory\AccessoryArrayListType;
+use PHPStan\Type\Accessory\AccessoryNonEmptyStringType;
+use PHPStan\Type\Accessory\AccessoryNumericStringType;
+use PHPStan\Type\Accessory\NonEmptyArrayType;
+use PHPStan\Type\ArrayType;
+use PHPStan\Type\BooleanType;
+use PHPStan\Type\ClassStringType;
+use PHPStan\Type\Constant\ConstantArrayTypeBuilder;
+use PHPStan\Type\Constant\ConstantBooleanType;
+use PHPStan\Type\Constant\ConstantFloatType;
+use PHPStan\Type\Constant\ConstantIntegerType;
+use PHPStan\Type\Constant\ConstantStringType;
+use PHPStan\Type\Enum\EnumCaseObjectType;
+use PHPStan\Type\FloatType;
+use PHPStan\Type\IntegerRangeType;
+use PHPStan\Type\IntegerType;
+use PHPStan\Type\MixedType;
+use PHPStan\Type\NeverType;
+use PHPStan\Type\NullType;
+use PHPStan\Type\ObjectType;
+use PHPStan\Type\ObjectWithoutClassType;
+use PHPStan\Type\StringType;
+use PHPStan\Type\Type;
+use PHPStan\Type\TypeCombinator;
+use PHPStan\Type\VoidType;
+
+/**
+ * Converts a type inferred by Mago into the PHPStan type a rule expects from Scope::getType().
+ *
+ * Anything without a faithful counterpart becomes `mixed`: a rule then sees "unknown",
+ * which every rule already has to handle, rather than a wrong precise type.
+ */
+final class TypeMapper
+{
+    /** @var array<string, int> */
+    private array $unmapped = [];
+
+    public function toPhpstan(MagoType $type): Type
+    {
+        $atomics = array_map($this->mapAtomic(...), $type->atomicTypes);
+
+        return 1 === \count($atomics) ? $atomics[0] : TypeCombinator::union(...$atomics);
+    }
+
+    /**
+     * @return array<string, int> Mago atomic types mapped to `mixed`, with their count
+     */
+    public function getUnmapped(): array
+    {
+        return $this->unmapped;
+    }
+
+    private function mapAtomic(AtomicType $atomic): Type
+    {
+        return match (true) {
+            $atomic instanceof SimpleAtomicType => match ($atomic->kind) {
+                SimpleAtomicTypeKind::Null => new NullType(),
+                SimpleAtomicTypeKind::Void => new VoidType(),
+                SimpleAtomicTypeKind::Never => new NeverType(),
+                SimpleAtomicTypeKind::Placeholder => $this->unknown($atomic),
+            },
+            $atomic instanceof MagoMixedType => new MixedType(),
+            $atomic instanceof ScalarType => $this->mapScalar($atomic),
+            $atomic instanceof NamedObjectType => new ObjectType($atomic->name),
+            $atomic instanceof EnumType => null === $atomic->case ? new ObjectType($atomic->name) : new EnumCaseObjectType($atomic->name, $atomic->case),
+            $atomic instanceof AnyObjectType => new ObjectWithoutClassType(),
+            $atomic instanceof ListType => $this->mapList($atomic),
+            $atomic instanceof KeyedArrayType => $this->mapKeyedArray($atomic),
+            default => $this->unknown($atomic),
+        };
+    }
+
+    private function mapScalar(ScalarType $scalar): Type
+    {
+        $refinement = $scalar->refinement;
+
+        return match ($scalar->kind) {
+            ScalarTypeKind::Boolean => \is_bool($refinement) ? new ConstantBooleanType($refinement) : new BooleanType(),
+            ScalarTypeKind::Integer => $refinement instanceof MagoIntegerType ? $this->mapInteger($refinement) : new IntegerType(),
+            ScalarTypeKind::Float => $refinement instanceof MagoFloatType && FloatTypeKind::Literal === $refinement->kind ? new ConstantFloatType((float) $refinement->value) : new FloatType(),
+            ScalarTypeKind::String => $refinement instanceof MagoStringType ? $this->mapString($refinement) : new StringType(),
+            ScalarTypeKind::ClassLikeString => $refinement instanceof ClassLikeStringType && null !== $refinement->literal
+                ? new ConstantStringType($refinement->literal, true)
+                : new ClassStringType(),
+            ScalarTypeKind::ArrayKey => TypeCombinator::union(new IntegerType(), new StringType()),
+            ScalarTypeKind::Numeric => TypeCombinator::union(new IntegerType(), new FloatType(), TypeCombinator::intersect(new StringType(), new AccessoryNumericStringType())),
+            ScalarTypeKind::Scalar => TypeCombinator::union(new IntegerType(), new FloatType(), new StringType(), new BooleanType()),
+        };
+    }
+
+    private function mapInteger(MagoIntegerType $integer): Type
+    {
+        return match ($integer->kind) {
+            IntegerTypeKind::Literal => new ConstantIntegerType((int) $integer->minimum),
+            IntegerTypeKind::From, IntegerTypeKind::To, IntegerTypeKind::Range => IntegerRangeType::fromInterval($integer->minimum, $integer->maximum),
+            IntegerTypeKind::General, IntegerTypeKind::UnspecifiedLiteral => new IntegerType(),
+        };
+    }
+
+    private function mapString(MagoStringType $string): Type
+    {
+        if (StringLiteralKind::Value === $string->literalKind) {
+            return new ConstantStringType((string) $string->literalValue);
+        }
+
+        $parts = [new StringType()];
+        if ($string->numeric) {
+            $parts[] = new AccessoryNumericStringType();
+        }
+        if ($string->nonEmpty || $string->truthy) {
+            $parts[] = new AccessoryNonEmptyStringType();
+        }
+
+        return TypeCombinator::intersect(...$parts);
+    }
+
+    private function mapList(ListType $list): Type
+    {
+        if (null !== $list->knownElements && null !== $list->knownCount) {
+            $builder = ConstantArrayTypeBuilder::createEmpty();
+            foreach ($list->knownElements as $element) {
+                $builder->setOffsetValueType(new ConstantIntegerType($element->index), $this->toPhpstan($element->type), $element->optional);
+            }
+
+            return $builder->getArray();
+        }
+
+        $type = TypeCombinator::intersect(new ArrayType(IntegerRangeType::createAllGreaterThanOrEqualTo(0), $this->toPhpstan($list->elementType)), new AccessoryArrayListType());
+
+        return $list->nonEmpty ? TypeCombinator::intersect($type, new NonEmptyArrayType()) : $type;
+    }
+
+    private function mapKeyedArray(KeyedArrayType $array): Type
+    {
+        if (null === $array->knownItems) {
+            $type = new ArrayType($this->toPhpstan($array->keyType ?? MagoType::mixed()), $this->toPhpstan($array->valueType ?? MagoType::mixed()));
+
+            return $array->nonEmpty ? TypeCombinator::intersect($type, new NonEmptyArrayType()) : $type;
+        }
+
+        if (null !== $array->keyType) {
+            // A shape with a fallback (`array{a: int, ...<string, mixed>}`) has no exact PHPStan counterpart.
+            return new ArrayType(new MixedType(), new MixedType());
+        }
+
+        $builder = ConstantArrayTypeBuilder::createEmpty();
+        foreach ($array->knownItems as $item) {
+            $builder->setOffsetValueType($this->mapKey($item->key), $this->toPhpstan($item->type), $item->optional);
+        }
+
+        return $builder->getArray();
+    }
+
+    private function mapKey(ArrayKey $key): Type
+    {
+        return match ($key->kind) {
+            ArrayKeyKind::Integer => new ConstantIntegerType((int) $key->value),
+            ArrayKeyKind::String => new ConstantStringType((string) $key->value),
+            ArrayKeyKind::ClassLikeConstant => TypeCombinator::union(new IntegerType(), new StringType()),
+        };
+    }
+
+    private function unknown(AtomicType $atomic): Type
+    {
+        $name = $atomic::class.'('.$atomic.')';
+        $this->unmapped[$name] = ($this->unmapped[$name] ?? 0) + 1;
+
+        return new MixedType();
+    }
+}

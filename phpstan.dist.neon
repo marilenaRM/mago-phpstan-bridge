@@ -1,0 +1,11 @@
+parameters:
+    level: max
+    paths:
+        - src
+        - examples
+        - worker.php
+    ignoreErrors:
+        # The bridge exists to implement PHPStan's Scope outside PHPStan.
+        -
+            identifier: phpstanApi.interface
+            path: src/Scope/UnsupportedScope.php
