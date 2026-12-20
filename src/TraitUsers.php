@@ -97,6 +97,28 @@ final class TraitUsers
             || $native->getMethod($methodName)->getBetterReflection()->getDeclaringClass()->getName() === $traitName;
     }
 
+    /**
+     * The aliases $className gives $traitName's methods, as its `use` adaptations declare them.
+     *
+     * @return array<string, string> lowercased method name => alias
+     */
+    public function methodAliases(string $className, string $traitName): array
+    {
+        if (!$this->reflectionProvider->hasClass($className)) {
+            return [];
+        }
+
+        $aliases = [];
+        foreach ($this->reflectionProvider->getClass($className)->getNativeReflection()->getTraitAliases() as $alias => $traitMethod) {
+            [$trait, $method] = explode('::', $traitMethod, 2) + [1 => ''];
+            if (strtolower($trait) === strtolower($traitName)) {
+                $aliases[strtolower($method)] = $alias;
+            }
+        }
+
+        return $aliases;
+    }
+
     private function usesDirectly(string $className, string $trait): bool
     {
         foreach ($this->reflectionProvider->getClass($className)->getNativeReflection()->getTraitNames() as $usedTrait) {

@@ -5,17 +5,22 @@ declare(strict_types=1);
 namespace MagoPhpstanBridge\Flow;
 
 use MagoPhpstanBridge\Scope\MagoScope;
+use MagoPhpstanBridge\Scope\UnsupportedScopeMethod;
+use PhpParser\Comment\Doc;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Stmt;
+use PHPStan\Analyser\ConditionalTypeResolver;
 use PHPStan\Analyser\ImpurePoint;
-use PHPStan\DependencyInjection\Container;
 use PHPStan\Analyser\OutOfClassScope;
 use PHPStan\Analyser\Scope;
 use PHPStan\Analyser\StatementExitPoint;
 use PHPStan\Analyser\ThrowPoint;
+use PHPStan\DependencyInjection\Container;
 use PHPStan\Node\ExecutionEndNode;
+use PHPStan\Node\Expr\TypeExpr;
 use PHPStan\Node\PropertyAssignNode;
+use PHPStan\Reflection\Callables\CallableParametersAcceptor;
 use PHPStan\Reflection\Callables\SimpleImpurePoint;
 use PHPStan\Reflection\ExtendedMethodReflection;
 use PHPStan\Reflection\FunctionReflection;
@@ -26,10 +31,12 @@ use PHPStan\Type\Constant\ConstantIntegerType;
 use PHPStan\Type\DynamicFunctionThrowTypeExtension;
 use PHPStan\Type\DynamicMethodThrowTypeExtension;
 use PHPStan\Type\DynamicStaticMethodThrowTypeExtension;
+use PHPStan\Type\FileTypeMapper;
 use PHPStan\Type\NeverType;
 use PHPStan\Type\ObjectType;
 use PHPStan\Type\Type;
 use PHPStan\Type\TypeCombinator;
+use PHPStan\Type\UnionType;
 
 /**
  * Rebuilds, from the syntax and Mago's types, what PHPStan's statement and expression
@@ -48,6 +55,17 @@ final class FlowAnalyser
 
     /** @var list<Stmt\Return_> */
     private array $returns = [];
+
+    /** @var list<Stmt\Return_> */
+    private array $returnsAfterFinally = [];
+
+    /**
+     * The calls walked in this body that never return, by object id, so that an expression
+     * statement does not compute its call a second time.
+     *
+     * @var array<int, true>
+     */
+    private array $neverReturningCalls = [];
 
     /** @var list<Expr\Yield_|Expr\YieldFrom> */
     private array $yields = [];
@@ -71,6 +89,8 @@ final class FlowAnalyser
         private readonly array $functionThrowTypeExtensions,
         private readonly array $methodThrowTypeExtensions,
         private readonly array $staticMethodThrowTypeExtensions,
+        private readonly FileTypeMapper $fileTypeMapper,
+        private readonly bool $checkWholePhpVersionRange,
     ) {
     }
 
@@ -78,6 +98,8 @@ final class FlowAnalyser
     {
         $exceptions = $container->getParameter('exceptions');
         \assert(\is_array($exceptions));
+        $featureToggles = $container->getParameter('featureToggles');
+        \assert(\is_array($featureToggles));
 
         return new self(
             $container->getByType(ReflectionProvider::class),
@@ -85,6 +107,8 @@ final class FlowAnalyser
             $container->getExtensionsCollection(DynamicFunctionThrowTypeExtension::class)->getAll(),
             $container->getExtensionsCollection(DynamicMethodThrowTypeExtension::class)->getAll(),
             $container->getExtensionsCollection(DynamicStaticMethodThrowTypeExtension::class)->getAll(),
+            $container->getByType(FileTypeMapper::class),
+            true === ($featureToggles['checkWholePhpVersionRange'] ?? false),
         );
     }
 
@@ -93,18 +117,21 @@ final class FlowAnalyser
         $this->scope = $scope;
         $this->function = $function;
         $this->returns = [];
+        $this->returnsAfterFinally = [];
+        $this->neverReturningCalls = [];
         $this->yields = [];
         $this->executionEnds = [];
         $this->propertyAssigns = [];
 
         $result = $this->statements($function->stmts ?? [], $function);
 
-        return new BodyFlow($result, $this->returns, $this->yields, $this->executionEnds, $this->propertyAssigns);
+        return new BodyFlow($result, $this->returns, $this->returnsAfterFinally, $this->yields, $this->executionEnds, $this->propertyAssigns);
     }
 
     /**
-     * StatementsHandler::doProcessStmtNodes(): statements after one that always terminates
-     * are not walked; a body's last statement is an execution end.
+     * StatementsHandler::processStatementStep(): statements after one that always terminates
+     * are not walked, until a label a `goto` before it jumps to; a body's last statement is an
+     * execution end.
      *
      * @param array<Node> $nodes
      */
@@ -112,9 +139,11 @@ final class FlowAnalyser
     {
         $isBody = $parent === $this->function;
         $stmts = array_values(array_filter($nodes, static fn (Node $node): bool => $node instanceof Stmt));
-        $results = [];
         $terminated = false;
         $hasYield = false;
+        $exitPoints = [];
+        $throwPoints = [];
+        $impurePoints = [];
 
         foreach ($stmts as $i => $stmt) {
             if ($terminated && !($stmt instanceof Stmt\Function_ || $stmt instanceof Stmt\ClassLike || $stmt instanceof Stmt\Label)) {
@@ -124,17 +153,37 @@ final class FlowAnalyser
             $result = $this->statement($stmt);
             $hasYield = $hasYield || $result->hasYield;
 
+            if ($stmt instanceof Stmt\Label) {
+                // mergeForwardGotoExitPoints(): a goto to this label is no exit any more,
+                // and the statements after it are reached through it.
+                $remaining = [];
+                foreach ($exitPoints as $exitPoint) {
+                    $exit = $exitPoint->getStatement();
+                    if ($exit instanceof Stmt\Goto_ && $exit->name->name === $stmt->name->name) {
+                        $terminated = false;
+                    } else {
+                        $remaining[] = $exitPoint;
+                    }
+                }
+                $exitPoints = $remaining;
+                if ($terminated) {
+                    continue;
+                }
+            }
+
             if ($isBody && $i === \count($stmts) - 1) {
                 $this->executionEnd($stmt, $result, $hasYield);
             }
 
-            $results[] = $result;
+            $exitPoints = [...$exitPoints, ...$result->exitPoints];
+            $throwPoints = [...$throwPoints, ...$result->throwPoints];
+            $impurePoints = [...$impurePoints, ...$result->impurePoints];
             if (!$terminated && $result->alwaysTerminating) {
                 $terminated = true;
             }
         }
 
-        $list = FlowResult::sequence($results, $terminated);
+        $list = new FlowResult($hasYield, $terminated, $exitPoints, $throwPoints, $impurePoints);
 
         if ($isBody && [] === $stmts) {
             $node = $this->function instanceof Expr\Closure ? new Stmt\Expression($this->function, $this->function->getAttributes()) : $this->function;
@@ -153,7 +202,57 @@ final class FlowAnalyser
         }
     }
 
+    /**
+     * NodeScopeResolver::processStmtNode(): a @throws tag on the statement replaces the throw
+     * points of what it does.
+     */
     private function statement(Stmt $stmt): FlowResult
+    {
+        $result = $this->statementResult($stmt);
+        $overriding = $this->overridingThrowPoints($stmt);
+
+        return null === $overriding ? $result : new FlowResult($result->hasYield, $result->alwaysTerminating, $result->exitPoints, $overriding, $result->impurePoints, $result->endStatements);
+    }
+
+    /**
+     * StatementsHandler::getOverridingThrowPoints().
+     *
+     * @return list<ThrowPoint>|null
+     */
+    private function overridingThrowPoints(Stmt $stmt): ?array
+    {
+        if ($stmt instanceof Stmt\Static_ || $stmt instanceof Stmt\Global_ || $stmt instanceof Stmt\Property || $stmt instanceof Stmt\ClassConst
+            || $stmt instanceof Stmt\Const_ || $stmt instanceof Stmt\ClassLike || $stmt instanceof Stmt\Function_ || $stmt instanceof Stmt\ClassMethod) {
+            return null;
+        }
+
+        foreach ($stmt->getComments() as $comment) {
+            if (!$comment instanceof Doc) {
+                continue;
+            }
+            try {
+                $function = $this->scope->getFunction();
+            } catch (UnsupportedScopeMethod) {
+                // A property hook has no function reflection here; its name does not change
+                // how the tag resolves.
+                $function = null;
+            }
+            $throwsTag = $this->fileTypeMapper->getResolvedPhpDoc(
+                $this->scope->getFile(),
+                $this->scope->getClassReflection()?->getName(),
+                $this->scope->getTraitReflection()?->getName(),
+                $function?->getName(),
+                $comment->getText(),
+            )->getThrowsTag();
+            if (null !== $throwsTag) {
+                return $throwsTag->getType()->isVoid()->yes() ? [] : [ThrowPoint::createExplicit($this->scope, $throwsTag->getType(), $stmt, false)];
+            }
+        }
+
+        return null;
+    }
+
+    private function statementResult(Stmt $stmt): FlowResult
     {
         return match (true) {
             $stmt instanceof Stmt\Expression => $this->expressionStatement($stmt),
@@ -216,8 +315,17 @@ final class FlowAnalyser
             if ($var instanceof Expr\PropertyFetch) {
                 $impurePoints[] = $this->impure($var, 'propertyUnset', 'property unset', true);
                 $results[] = $this->expr($var->var);
+                if ($var->name instanceof Expr) {
+                    // UnsetHandler walks the target as a read: its dynamic name too.
+                    $results[] = $this->expr($var->name);
+                    $results[] = new FlowResult(false, false, [], $this->dynamicPropertyThrowPoints($var));
+                }
             } elseif ($var instanceof Expr\ArrayDimFetch) {
                 $results[] = $this->expr($var);
+                // UnsetHandler: unsetting an ArrayAccess offset calls offsetUnset()
+                if (null !== $var->dim && $this->mayBeArrayAccess($var->var)) {
+                    $results[] = new FlowResult(false, false, [], $this->throwPointsForCallOnType($this->scope->getType($var->var), 'offsetUnset', false));
+                }
             }
         }
 
@@ -355,6 +463,11 @@ final class FlowAnalyser
             default => false,
         };
 
+        // A loop that never iterates keeps its body's yields and exits, not its points.
+        if ($condType->isFalse()->yes()) {
+            $body = new FlowResult($body->hasYield, $body->alwaysTerminating, $body->exitPoints);
+        }
+
         return $this->loop($alwaysTerminating, $body, [$cond]);
     }
 
@@ -475,6 +588,15 @@ final class FlowAnalyser
 
         if (null !== $stmt->finally) {
             $finally = $this->statements($stmt->finally->stmts, $stmt->finally);
+            if (!$finally->alwaysTerminating) {
+                // The value a try or catch returns is returned after the finally block runs.
+                foreach ($exitPoints as $exitPoint) {
+                    $exit = $exitPoint->getStatement();
+                    if ($exit instanceof Stmt\Return_ && null !== $exit->expr) {
+                        $this->returnsAfterFinally[] = $exit;
+                    }
+                }
+            }
             $alwaysTerminating = $alwaysTerminating || $finally->alwaysTerminating;
             $hasYield = $hasYield || $finally->hasYield;
             $throwPointsForLater = [...$throwPointsForLater, ...$finally->throwPoints];
@@ -638,7 +760,10 @@ final class FlowAnalyser
             // The array written to is read: $_SESSION['k'] = … accesses a superglobal.
             $var instanceof Expr\ArrayDimFetch => [...($var->var instanceof Expr\Variable ? [[$var->var, false]] : $this->assignTarget($var->var)), ...(null === $var->dim ? [] : [[$var->dim, false]])],
             $var instanceof Expr\Variable => $var->name instanceof Expr ? [[$var->name, false]] : [],
-            $var instanceof Expr\List_ => array_values(array_filter(array_map(static fn (?Node\ArrayItem $item): ?array => null === $item?->key ? null : [$item->key, false], $var->items))),
+            $var instanceof Expr\List_ => array_merge(...array_map(
+                fn (?Node\ArrayItem $item): array => null === $item ? [] : [...(null === $item->key ? [] : [[$item->key, false]]), ...$this->assignTarget($item->value)],
+                $var->items,
+            )),
             default => [],
         };
     }
@@ -702,6 +827,9 @@ final class FlowAnalyser
             case $expr instanceof Expr\New_:
                 if (!$expr->isFirstClassCallable()) {
                     [$impure, $throw, $terminates] = $this->call($expr, $inThrow);
+                    if ($terminates) {
+                        $this->neverReturningCalls[spl_object_id($expr)] = true;
+                    }
                 }
                 break;
             case $expr instanceof Expr\Throw_:
@@ -753,6 +881,27 @@ final class FlowAnalyser
                     $throw[] = ThrowPoint::createExplicit($this->scope, new ObjectType(\DivisionByZeroError::class), $expr, false);
                 }
                 break;
+            case $expr instanceof Expr\ArrayDimFetch:
+                // ArrayDimFetchHandler: reading an ArrayAccess offset calls offsetGet()
+                if ($this->mayBeArrayAccess($expr->var)) {
+                    $throw = $this->throwPointsForCallOnType($this->scope->getType($expr->var), 'offsetGet', $inThrow);
+                }
+                break;
+            case $expr instanceof Expr\Isset_:
+                // IssetHandler: isset($a[…]) calls offsetExists()
+                foreach ($expr->vars as $var) {
+                    if (!$var instanceof Expr\ArrayDimFetch) {
+                        continue;
+                    }
+                    if ($this->mayBeArrayAccess($var->var)) {
+                        $throw = [...$throw, ...$this->throwPointsForCallOnType($this->scope->getType($var->var), 'offsetExists', $inThrow)];
+                    }
+                }
+                break;
+            case ($expr instanceof Expr\PropertyFetch || $expr instanceof Expr\NullsafePropertyFetch) && $expr->name instanceof Expr:
+                // PropertyFetchHandler: a property read by a dynamic name may run a get hook
+                $throw = $this->dynamicPropertyThrowPoints($expr);
+                break;
             case $expr instanceof Expr\Match_:
                 // MatchHandler
                 if (!$this->isExhaustive($expr)) {
@@ -768,6 +917,9 @@ final class FlowAnalyser
 
         if ($expr instanceof Expr\Assign || $expr instanceof Expr\AssignRef || $expr instanceof Expr\AssignOp) {
             $impure = [...$impure, ...$this->assign($expr)];
+            $throw = [...$throw, ...($expr->var instanceof Expr\List_
+                ? $this->destructure($expr->var, $this->scope->getType($expr->expr), $inThrow)
+                : $this->writeThrowPoints($expr->var, $inThrow))];
             if (($expr instanceof Expr\AssignOp\Div || $expr instanceof Expr\AssignOp\Mod) && !$this->scope->getType($expr->expr)->toNumber()->isSuperTypeOf(new ConstantIntegerType(0))->no()) {
                 $throw[] = ThrowPoint::createExplicit($this->scope, new ObjectType(\DivisionByZeroError::class), $expr, false);
             }
@@ -800,9 +952,80 @@ final class FlowAnalyser
             }
         }
 
-        $this->propertyWrite($var, $expr->expr, $expr instanceof Expr\AssignOp);
+        if (!$var instanceof Expr\List_) {
+            $this->propertyWrite($var, $expr->expr, $expr instanceof Expr\AssignOp);
+        }
 
         return $points;
+    }
+
+    /**
+     * AssignHandler on `[…] = $value`: each item is assigned the value's offset.
+     *
+     * @return list<ThrowPoint> what writing the items may throw
+     */
+    private function destructure(Expr\List_ $list, Type $valueType, bool $inThrow): array
+    {
+        $throwPoints = [];
+        foreach ($list->items as $i => $item) {
+            if (null === $item) {
+                continue;
+            }
+            $offsetType = $valueType->getOffsetValueType(null === $item->key ? new ConstantIntegerType($i) : $this->scope->getType($item->key));
+            if ($item->value instanceof Expr\List_) {
+                $throwPoints = [...$throwPoints, ...$this->destructure($item->value, $offsetType, $inThrow)];
+            } else {
+                $this->propertyWrite($item->value, new TypeExpr($offsetType), false);
+                $throwPoints = [...$throwPoints, ...$this->writeThrowPoints($item->value, $inThrow)];
+            }
+        }
+
+        return $throwPoints;
+    }
+
+    /**
+     * AssignHandler: what writing a target may throw. An ArrayAccess offset calls offsetSet(); a
+     * property named dynamically may have a set hook; a property the holder does not declare
+     * goes through __set().
+     *
+     * @return list<ThrowPoint>
+     */
+    private function writeThrowPoints(Expr $var, bool $inThrow): array
+    {
+        if ($var instanceof Expr\List_) {
+            return [];
+        }
+
+        if ($var instanceof Expr\ArrayDimFetch) {
+            return $this->mayBeArrayAccess($var->var) ? $this->throwPointsForCallOnType($this->scope->getType($var->var), 'offsetSet', $inThrow) : [];
+        }
+
+        if (!$var instanceof Expr\PropertyFetch) {
+            return [];
+        }
+
+        $throwPoints = $var->name instanceof Expr ? $this->dynamicPropertyThrowPoints($var) : [];
+        $holderType = $this->scope->getType($var->var);
+        $declared = $var->name instanceof Node\Identifier && $holderType->hasInstanceProperty($var->name->toString())->yes();
+        if (!$declared && !$holderType->hasMethod('__set')->no()) {
+            $throwPoints = [...$throwPoints, ...$this->throwPointsForCallOnType($holderType, '__set', $inThrow)];
+        }
+
+        return $throwPoints;
+    }
+
+    /**
+     * PropertyFetchHandler and AssignHandler: a property named dynamically may be hooked.
+     *
+     * @return list<ThrowPoint>
+     */
+    private function dynamicPropertyThrowPoints(Expr\PropertyFetch|Expr\NullsafePropertyFetch $fetch): array
+    {
+        $supportsPropertyHooks = $this->scope->getPhpVersion()->supportsPropertyHooks();
+
+        return ($this->checkWholePhpVersionRange ? !$supportsPropertyHooks->no() : $supportsPropertyHooks->yes())
+            ? [ThrowPoint::createImplicit($this->scope, $fetch)]
+            : [];
     }
 
     /**
@@ -844,6 +1067,10 @@ final class FlowAnalyser
             return $this->new($call, $inThrow);
         }
 
+        if ($call instanceof Expr\FuncCall && $call->name instanceof Expr) {
+            return $this->callableCall($call, $inThrow);
+        }
+
         $callee = $this->callee($call);
         if (null === $callee) {
             [$identifier, $description] = $call instanceof Expr\FuncCall ? ['functionCall', 'call to unknown function'] : ['methodCall', 'call to unknown method'];
@@ -866,6 +1093,79 @@ final class FlowAnalyser
     }
 
     /**
+     * FuncCallHandler on `$callback(…)`: an invokable object is called through __invoke();
+     * otherwise the callable type's own throw and impure points, and one implicit throw point,
+     * as for any call without a function reflection.
+     *
+     * @return array{list<ImpurePoint>, list<ThrowPoint>, bool}
+     */
+    private function callableCall(Expr\FuncCall $call, bool $inThrow): array
+    {
+        \assert($call->name instanceof Expr);
+        $nameType = $this->scope->getType($call->name);
+        $impure = [];
+        $throw = [];
+        $returnsNever = false;
+
+        if ($nameType->isObject()->yes() && $nameType->isCallable()->yes() && (new ObjectType(\Closure::class))->isSuperTypeOf($nameType)->no()) {
+            [$impure, $throw, $returnsNever] = $this->call(new Expr\MethodCall($call->name, '__invoke', $call->args, $call->getAttributes()), $inThrow);
+        } elseif (!$nameType->isCallable()->no()) {
+            $acceptor = ParametersAcceptorSelector::combineVariantsForNormalization($call->getArgs(), $nameType->getCallableParametersAcceptors($this->scope), null);
+            if ($acceptor instanceof CallableParametersAcceptor) {
+                foreach ($acceptor->getThrowPoints() as $throwPoint) {
+                    if ($throwPoint->isExplicit()) {
+                        $throw[] = ThrowPoint::createExplicit($this->scope, $throwPoint->getType(), $call, $throwPoint->canContainAnyThrowable());
+                    } elseif ($this->implicitThrows) {
+                        $throw[] = ThrowPoint::createImplicit($this->scope, $call);
+                    }
+                }
+                foreach (SimpleImpurePoint::narrowByConditionalPurity($acceptor->getImpurePoints(), $acceptor, $this->scope, $call->getArgs()) as $impurePoint) {
+                    $impure[] = new ImpurePoint($this->scope, $call, $impurePoint->getIdentifier(), $impurePoint->getDescription(), $impurePoint->isCertain());
+                }
+            }
+            $returnsNever = self::returnsExplicitNever($acceptor);
+        }
+        $throw[] = ThrowPoint::createImplicit($this->scope, $call);
+
+        return [$impure, $throw, $returnsNever];
+    }
+
+    /**
+     * Whether `$expr[…]` may go through ArrayAccess, as the handlers check it.
+     */
+    private function mayBeArrayAccess(Expr $expr): bool
+    {
+        $type = $this->scope->getType($expr);
+
+        return !$type->isArray()->yes() && !(new ObjectType(\ArrayAccess::class))->isSuperTypeOf($type)->no();
+    }
+
+    /**
+     * MethodThrowPointHelper::getThrowPointsForCallOnType(): what calling an implicit method
+     * (offsetGet() on `$a[…]`, offsetExists() in isset()) may throw.
+     *
+     * @return list<ThrowPoint>
+     */
+    private function throwPointsForCallOnType(Type $type, string $methodName, bool $inThrow): array
+    {
+        // Like PHPStan's, the synthetic call has no position: a rule placing an error on it
+        // gets line -1, which falls back to the node's line.
+        $call = new Expr\MethodCall(new TypeExpr($type), $methodName);
+        if ($type instanceof UnionType) {
+            $type = $type->filterTypes(static fn (Type $member): bool => $member->hasMethod($methodName)->yes());
+        }
+        if ($type instanceof NeverType || !$type->hasMethod($methodName)->yes()) {
+            return [ThrowPoint::createImplicit($this->scope, $call)];
+        }
+
+        $method = $type->getMethod($methodName, new OutOfClassScope());
+        $variant = ParametersAcceptorSelector::combineVariantsForNormalization([], $method->getVariants(), $method->getNamedArgumentsVariants());
+        $throwPoint = $this->callThrowPoint($method, $variant, $call, $inThrow, self::returnsExplicitNever($variant));
+
+        return null === $throwPoint ? [] : [$throwPoint];
+    }
+
+    /**
      * MethodThrowPointHelper::getThrowPoint() and FuncCallHandler::getFunctionThrowPoint().
      */
     private function callThrowPoint(ExtendedMethodReflection|FunctionReflection $callee, ParametersAcceptor $variant, Expr\MethodCall|Expr\NullsafeMethodCall|Expr\StaticCall|Expr\FuncCall $call, bool $inThrow, bool $returnsNever): ?ThrowPoint
@@ -875,7 +1175,17 @@ final class FlowAnalyser
             return null === $throwType || $throwType->isVoid()->yes() ? null : ThrowPoint::createExplicit($this->scope, $throwType, $call, false);
         }
 
-        $throwType = $callee->getThrowType() ?? ($returnsNever ? new ObjectType(\Throwable::class) : null);
+        if (($call instanceof Expr\MethodCall || $call instanceof Expr\NullsafeMethodCall) && $callee instanceof ExtendedMethodReflection
+            && \in_array($callee->getName(), ['invoke', 'invokeArgs'], true)
+            && \in_array($callee->getDeclaringClass()->getName(), [\ReflectionMethod::class, \ReflectionFunction::class], true)) {
+            return ThrowPoint::createImplicit($this->scope, $call);
+        }
+
+        $throwType = $callee->getThrowType();
+        if (null !== $throwType) {
+            $throwType = ConditionalTypeResolver::resolveForCall($throwType, $variant, $call->getArgs(), $this->scope);
+        }
+        $throwType ??= $returnsNever ? new ObjectType(\Throwable::class) : null;
         if (null !== $throwType) {
             return $throwType->isVoid()->yes() ? null : ThrowPoint::createExplicit($this->scope, $throwType, $call, true);
         }
@@ -970,6 +1280,7 @@ final class FlowAnalyser
         $throw = [];
         $throwType = $constructor->getThrowType();
         if (null !== $throwType) {
+            $throwType = ConditionalTypeResolver::resolveForCall($throwType, $variant, $new->getArgs(), $this->scope);
             if (!$throwType->isVoid()->yes()) {
                 $throw[] = ThrowPoint::createExplicit($this->scope, $throwType, $new, true);
             }
@@ -1032,13 +1343,9 @@ final class FlowAnalyser
             return $this->isExplicitNever($expr->expr);
         }
 
-        if (($expr instanceof Expr\MethodCall || $expr instanceof Expr\NullsafeMethodCall || $expr instanceof Expr\StaticCall || $expr instanceof Expr\FuncCall) && !$expr->isFirstClassCallable()) {
-            $callee = $this->callee($expr);
-            if (null === $callee) {
-                return false;
-            }
-
-            return !$this->mayShortCircuit($expr) && self::returnsExplicitNever(ParametersAcceptorSelector::selectFromArgs($this->scope, $expr->getArgs(), $callee->getVariants(), $callee->getNamedArgumentsVariants()));
+        if ($expr instanceof Expr\MethodCall || $expr instanceof Expr\NullsafeMethodCall || $expr instanceof Expr\StaticCall || $expr instanceof Expr\FuncCall) {
+            // expressionStatement() walked the expression first, so own() has seen this call.
+            return isset($this->neverReturningCalls[spl_object_id($expr)]);
         }
 
         return false;

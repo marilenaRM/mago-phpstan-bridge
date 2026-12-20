@@ -4,11 +4,12 @@ declare(strict_types=1);
 
 namespace MagoPhpstanBridge\Type;
 
-use Mago\Sdk\Analyzer\Type as MagoType;
 use Mago\Sdk\Analyzer\Type\AnyObjectType;
 use Mago\Sdk\Analyzer\Type\ArrayKey;
 use Mago\Sdk\Analyzer\Type\ArrayKeyKind;
+use Mago\Sdk\Analyzer\Type as MagoType;
 use Mago\Sdk\Analyzer\Type\AtomicType;
+use Mago\Sdk\Analyzer\Type\CallableType as MagoCallableType;
 use Mago\Sdk\Analyzer\Type\ClassLikeStringType;
 use Mago\Sdk\Analyzer\Type\EnumType;
 use Mago\Sdk\Analyzer\Type\FloatType as MagoFloatType;
@@ -25,19 +26,26 @@ use Mago\Sdk\Analyzer\Type\SimpleAtomicType;
 use Mago\Sdk\Analyzer\Type\SimpleAtomicTypeKind;
 use Mago\Sdk\Analyzer\Type\StringLiteralKind;
 use Mago\Sdk\Analyzer\Type\StringType as MagoStringType;
+use PHPStan\Reflection\Callables\SimpleImpurePoint;
+use PHPStan\Reflection\Native\NativeParameterReflection;
+use PHPStan\Reflection\PassedByReference;
+use PHPStan\TrinaryLogic;
 use PHPStan\Type\Accessory\AccessoryArrayListType;
 use PHPStan\Type\Accessory\AccessoryNonEmptyStringType;
 use PHPStan\Type\Accessory\AccessoryNumericStringType;
 use PHPStan\Type\Accessory\NonEmptyArrayType;
 use PHPStan\Type\ArrayType;
 use PHPStan\Type\BooleanType;
+use PHPStan\Type\CallableType;
 use PHPStan\Type\ClassStringType;
+use PHPStan\Type\ClosureType;
 use PHPStan\Type\Constant\ConstantArrayTypeBuilder;
 use PHPStan\Type\Constant\ConstantBooleanType;
 use PHPStan\Type\Constant\ConstantFloatType;
 use PHPStan\Type\Constant\ConstantIntegerType;
 use PHPStan\Type\Constant\ConstantStringType;
 use PHPStan\Type\Enum\EnumCaseObjectType;
+use PHPStan\Type\ErrorType;
 use PHPStan\Type\FloatType;
 use PHPStan\Type\IntegerRangeType;
 use PHPStan\Type\IntegerType;
@@ -93,6 +101,7 @@ final class TypeMapper
             $atomic instanceof AnyObjectType => new ObjectWithoutClassType(),
             $atomic instanceof ListType => $this->mapList($atomic),
             $atomic instanceof KeyedArrayType => $this->mapKeyedArray($atomic),
+            $atomic instanceof MagoCallableType && null !== $atomic->signature => $this->mapCallable($atomic),
             default => $this->unknown($atomic),
         };
     }
@@ -195,6 +204,44 @@ final class TypeMapper
             ArrayKeyKind::String => new ConstantStringType((string) $key->value),
             ArrayKeyKind::ClassLikeConstant => TypeCombinator::union(new IntegerType(), new StringType()),
         };
+    }
+
+    /**
+     * `callable(…): …` and `Closure(…): …`, as PHPStan's TypeNodeResolver builds them from a
+     * PHPDoc signature: a declared never return type is explicit.
+     */
+    private function mapCallable(MagoCallableType $callable): Type
+    {
+        $signature = $callable->signature;
+        \assert(null !== $signature);
+
+        $variadic = false;
+        $parameters = [];
+        foreach ($signature->parameters as $i => $parameter) {
+            $variadic = $variadic || $parameter->variadic;
+            $parameters[] = new NativeParameterReflection(
+                null === $parameter->name ? 'p'.($i + 1) : ltrim($parameter->name, '$'),
+                $parameter->hasDefault || $parameter->variadic,
+                null === $parameter->type ? new MixedType() : $this->toPhpstan($parameter->type),
+                $parameter->byReference ? PassedByReference::createCreatesNewVariable() : PassedByReference::createNo(),
+                $parameter->variadic,
+                null,
+            );
+        }
+
+        $returnType = null === $signature->returnType ? new MixedType() : $this->toPhpstan($signature->returnType);
+        if ($returnType instanceof NeverType) {
+            $returnType = new NeverType(true);
+        }
+
+        if ($signature->pure && $returnType->isVoid()->yes()) {
+            // A pure callable that returns nothing is a contradiction PHPStan resolves to an error type.
+            return new ErrorType();
+        }
+
+        return $signature->closure
+            ? new ClosureType($parameters, $returnType, $variadic, impurePoints: $signature->pure ? [] : [new SimpleImpurePoint('functionCall', 'call to a Closure', false)])
+            : new CallableType($parameters, $returnType, $variadic, isPure: $signature->pure ? TrinaryLogic::createYes() : null);
     }
 
     private function unknown(AtomicType $atomic): Type

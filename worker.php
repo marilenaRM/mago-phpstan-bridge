@@ -21,6 +21,8 @@ use MagoPhpstanBridge\Node\ReturnStatementsNodeFactory;
 use MagoPhpstanBridge\PhpstanRulesPlugin;
 use MagoPhpstanBridge\Scope\FunctionReflectionFactory;
 use MagoPhpstanBridge\TraitUsers;
+use PHPStan\Analyser\ConstantResolver;
+use PHPStan\Command\BootstrapFilesRunner;
 use PHPStan\DependencyInjection\ContainerFactory;
 use PHPStan\File\FileFinder;
 use PHPStan\Node\ClosureReturnStatementsNode;
@@ -30,9 +32,13 @@ use PHPStan\Node\FunctionReturnStatementsNode;
 use PHPStan\Node\MethodReturnStatementsNode;
 use PHPStan\Node\ReturnStatementsNode;
 use PHPStan\Parser\Parser;
+use PHPStan\Php\ConfiguredPhpVersionRangeHelper;
 use PHPStan\Php\PhpVersion;
+use PHPStan\Php\PhpVersionFactory;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Rules\Rule;
+use PHPStan\Type\Constant\ConstantIntegerType;
+use PHPStan\Type\IntegerRangeType;
 
 $bridgeLoader = require __DIR__.'/vendor/autoload.php';
 \assert($bridgeLoader instanceof ClassLoader);
@@ -70,6 +76,22 @@ $paths = $factory->create($tmp, [$config], [], $projectPaths)->getParameter('pat
 $container = $factory->create($tmp, [$config], $paths, $projectPaths, analysedPathsFromConfig: $paths);
 ContainerFactory::postInitializeContainer($container);
 
+// Like BootstrapFilesRunner::run(): the config's bootstrapFiles, with $container in scope,
+// before any rule is built; the autoloaders they register reach reflection.
+$autoloadFunctionsBefore = spl_autoload_functions();
+$bootstrapFiles = $container->getParameter('bootstrapFiles');
+\assert(\is_array($bootstrapFiles));
+foreach ($bootstrapFiles as $bootstrapFile) {
+    \assert(\is_string($bootstrapFile));
+    if (!is_file($bootstrapFile)) {
+        throw new RuntimeException(sprintf('Bootstrap file %s does not exist.', $bootstrapFile));
+    }
+    (static function (string $file) use ($container): void {
+        require_once $file;
+    })($bootstrapFile);
+}
+BootstrapFilesRunner::mergeNewAutoloadFunctions($autoloadFunctionsBefore);
+
 $rules = [];
 foreach ($container->getServicesByTag('phpstan.rules.rule') as $rule) {
     \assert($rule instanceof Rule);
@@ -93,6 +115,13 @@ foreach ($container->getServicesByTag('phpstan.rules.rule') as $rule) {
 
 // The parser PHPStan analyses with, minus its cache: it runs the extensions'
 // richParserNodeVisitor services, which rules may rely on.
+// The PHP_VERSION_ID values getPhpVersion() answers, as MutatingScope::resolvePhpVersion() does
+// outside version guards: the configured phpVersion range, else the single analysed version.
+[$minPhpVersion, $maxPhpVersion] = $container->getByType(ConfiguredPhpVersionRangeHelper::class)->getVersionRange();
+$phpVersionId = null === $minPhpVersion && (null === $maxPhpVersion || PhpVersionFactory::MAX_PHP_VERSION === $maxPhpVersion->getVersionId())
+    ? new ConstantIntegerType($container->getByType(PhpVersion::class)->getVersionId())
+    : IntegerRangeType::fromInterval($minPhpVersion?->getVersionId() ?? ConstantResolver::PHP_MIN_ANALYZABLE_VERSION_ID, $maxPhpVersion?->getVersionId());
+
 $parser = $container->getService('currentPhpVersionRichParser');
 \assert($parser instanceof Parser);
 
@@ -119,7 +148,7 @@ $functionReflectionFactory = FunctionReflectionFactory::fromContainer($container
                 return array_values($fileFinder->findFiles($paths)->getFiles());
             }),
             new ReturnStatementsNodeFactory(FlowAnalyser::fromContainer($container), $functionReflectionFactory),
-            $container->getByType(PhpVersion::class),
+            $phpVersionId,
         ),
     ],
 )))->run();

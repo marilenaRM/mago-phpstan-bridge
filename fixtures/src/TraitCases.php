@@ -105,3 +105,21 @@ final class Overrides
         return null;
     }
 }
+
+trait Counting
+{
+    private int $count = 0;
+
+    public function getNext(): int
+    {
+        return ++$this->count;
+    }
+}
+
+// PHPStan analyses getNext() under its alias only.
+final class AliasesCounting
+{
+    use Counting {
+        getNext as getIncremented;
+    }
+}

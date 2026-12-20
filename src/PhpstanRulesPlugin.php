@@ -27,10 +27,10 @@ use PHPStan\Node\FunctionReturnStatementsNode;
 use PHPStan\Node\MethodReturnStatementsNode;
 use PHPStan\Node\ReturnStatementsNode;
 use PHPStan\Parser\Parser;
-use PHPStan\Php\PhpVersion;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Rules\LineRuleError;
 use PHPStan\Rules\Rule;
+use PHPStan\Type\Type;
 
 /**
  * Runs PHPStan rules on every file Mago analyses, after Mago has inferred its types.
@@ -58,7 +58,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         private readonly FunctionReflectionFactory $functionReflectionFactory,
         private readonly TraitUsers $traitUsers,
         private readonly ReturnStatementsNodeFactory $returnStatementsNodeFactory,
-        private readonly PhpVersion $phpVersion,
+        private readonly Type $phpVersionId,
     ) {
         $this->mapper = new TypeMapper();
         $this->buildsReturnStatements = [] !== array_filter(
@@ -117,7 +117,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             $traitName,
             $function,
             $this->functionReflectionFactory,
-            $this->phpVersion,
+            $this->phpVersionId,
             $anonymousFunction,
         );
         $onNode = function (Node $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function, Node\Expr\Closure|Node\Expr\ArrowFunction|null $anonymousFunction) use ($context, $source, $scopeFor): void {
@@ -168,7 +168,9 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
 
             foreach ($this->traitUsers->usingClasses($context->codebase, $traitName) as $className) {
                 $takesMethod = fn (string $method): bool => $this->traitUsers->takesMethodFromTrait($className, $traitName, $method);
-                (new NodeTraverser(ContextVisitor::inTrait($onNode, $nameAnonymousClass, $traitName, $className, $takesMethod)))->traverse($trait->stmts);
+                (new NodeTraverser(ContextVisitor::inTrait($onNode, $nameAnonymousClass, $traitName, $className, $takesMethod)))->traverse(
+                    self::withAliases($trait->stmts, $this->traitUsers->methodAliases($className, $traitName)),
+                );
             }
         }
 
@@ -221,7 +223,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             }
 
             foreach ($errors as $error) {
-                $span = $error instanceof LineRuleError && $error->getLine() !== $node->getStartLine()
+                $span = $error instanceof LineRuleError && -1 !== $error->getLine() && $error->getLine() !== $node->getStartLine()
                     ? self::lineSpan($contents, $error->getLine())
                     : new Span($node->getStartFilePos(), $node->getEndFilePos() + 1);
 
@@ -236,6 +238,30 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             sprintf('%s: %s', $what, $e->getMessage()),
             new Span($node->getStartFilePos(), $node->getEndFilePos() + 1),
         ));
+    }
+
+    /**
+     * TraitUseHandler: a method the class takes under an alias (`use T { foo as bar; }`) is
+     * analysed under that name, once.
+     *
+     * @param array<Node\Stmt>       $stmts
+     * @param array<string, string> $aliases lowercased method name => alias
+     *
+     * @return array<Node\Stmt>
+     */
+    private static function withAliases(array $stmts, array $aliases): array
+    {
+        foreach ($stmts as $i => $stmt) {
+            if (!$stmt instanceof Node\Stmt\ClassMethod || !isset($aliases[$stmt->name->toLowerString()])) {
+                continue;
+            }
+            $method = clone $stmt;
+            $method->setAttribute('originalTraitMethodName', $stmt->name->toLowerString());
+            $method->name = new Node\Identifier($aliases[$stmt->name->toLowerString()], $stmt->name->getAttributes());
+            $stmts[$i] = $method;
+        }
+
+        return $stmts;
     }
 
     /**
