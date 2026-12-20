@@ -6,7 +6,7 @@
     "require": {
         "php": ">=8.3",
         "carthage-software/mago": "^1.67",
-        "phpstan/phpstan": "^2.1"
+        "phpstan/phpstan": "^2.4"
     },
     "autoload": {
         "psr-4": {

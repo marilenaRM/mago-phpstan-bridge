@@ -20,7 +20,9 @@ use MagoPhpstanBridge\Flow\FlowAnalyser;
 use MagoPhpstanBridge\Node\ReturnStatementsNodeFactory;
 use MagoPhpstanBridge\PhpstanRulesPlugin;
 use MagoPhpstanBridge\Scope\FunctionReflectionFactory;
+use MagoPhpstanBridge\Scope\PhpVersionGuards;
 use MagoPhpstanBridge\TraitUsers;
+use MagoPhpstanBridge\Type\TypeMapper;
 use PHPStan\Analyser\ConstantResolver;
 use PHPStan\Command\BootstrapFilesRunner;
 use PHPStan\DependencyInjection\ContainerFactory;
@@ -35,6 +37,7 @@ use PHPStan\Parser\Parser;
 use PHPStan\Php\ConfiguredPhpVersionRangeHelper;
 use PHPStan\Php\PhpVersion;
 use PHPStan\Php\PhpVersionFactory;
+use PHPStan\Reflection\InitializerExprTypeResolver;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Rules\Rule;
 use PHPStan\Type\Constant\ConstantIntegerType;
@@ -118,9 +121,17 @@ foreach ($container->getServicesByTag('phpstan.rules.rule') as $rule) {
 // The PHP_VERSION_ID values getPhpVersion() answers, as MutatingScope::resolvePhpVersion() does
 // outside version guards: the configured phpVersion range, else the single analysed version.
 [$minPhpVersion, $maxPhpVersion] = $container->getByType(ConfiguredPhpVersionRangeHelper::class)->getVersionRange();
-$phpVersionId = null === $minPhpVersion && (null === $maxPhpVersion || PhpVersionFactory::MAX_PHP_VERSION === $maxPhpVersion->getVersionId())
-    ? new ConstantIntegerType($container->getByType(PhpVersion::class)->getVersionId())
+$analysedVersionId = $container->getByType(PhpVersion::class)->getVersionId();
+$configuredRange = null === $minPhpVersion && (null === $maxPhpVersion || PhpVersionFactory::MAX_PHP_VERSION === $maxPhpVersion->getVersionId())
+    ? null
     : IntegerRangeType::fromInterval($minPhpVersion?->getVersionId() ?? ConstantResolver::PHP_MIN_ANALYZABLE_VERSION_ID, $maxPhpVersion?->getVersionId());
+$phpVersions = new PhpVersionGuards(
+    $configuredRange ?? new ConstantIntegerType($analysedVersionId),
+    // PHP_VERSION_ID before any guard, as ConstantResolver types it.
+    IntegerRangeType::fromInterval(max(ConstantResolver::PHP_MIN_ANALYZABLE_VERSION_ID, $minPhpVersion?->getVersionId() ?? 0), $maxPhpVersion?->getVersionId()),
+    $configuredRange,
+    $analysedVersionId,
+);
 
 $parser = $container->getService('currentPhpVersionRichParser');
 \assert($parser instanceof Parser);
@@ -146,9 +157,10 @@ $functionReflectionFactory = FunctionReflectionFactory::fromContainer($container
                 \assert($fileFinder instanceof FileFinder);
 
                 return array_values($fileFinder->findFiles($paths)->getFiles());
-            }),
+            }, $parser),
             new ReturnStatementsNodeFactory(FlowAnalyser::fromContainer($container), $functionReflectionFactory),
-            $phpVersionId,
+            $phpVersions,
+            new TypeMapper($reflectionProvider, $container->getByType(InitializerExprTypeResolver::class)),
         ),
     ],
 )))->run();

@@ -30,6 +30,9 @@ parameters:
         -
             identifier: phpstanApi.classConstant
             path: worker.php
+        -
+            identifier: phpstanApi.classConstant
+            path: src/Scope/PhpVersionGuards.php
         # Builds the ReturnStatementsNode PHPStan's ClassMethodHandler and FunctionHandler build; there is no public API for it.
         -
             identifier: phpstanApi.constructor
@@ -37,6 +40,11 @@ parameters:
         -
             identifier: phpstanApi.instanceofAssumption
             path: src/Node/ReturnStatementsNodeFactory.php
+        # A first-class callable's closure, built as PHPStan builds it so that its call replays the callee; there is no public API for it.
+        -
+            identifier: phpstanApi.method
+            message: '#ClosureOrigin::for|InitializerExprTypeResolver::createFirstClassCallable#'
+            path: src/Type/TypeMapper.php
         # Rules on FileNode need PHPStan's own node; its constructor is not covered by the promise.
         -
             identifier: phpstanApi.constructor

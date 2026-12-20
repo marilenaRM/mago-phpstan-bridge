@@ -55,16 +55,28 @@ handlers:
   is returned after a `finally` block (`getReturnStatementsAfterFinally()`).
 - **Throw points**: `throw`; calls and `new`, from the callee's `@throws` (a conditional one
   resolved against the arguments), a `never` return type, PHPStan's dynamic throw type
-  extensions or, with `exceptions.implicitThrows`, an implicit point; `$callback()`, from the
-  callable's type or its `__invoke()`; `ReflectionMethod::invoke()`; `ArrayAccess` reads,
-  writes (destructuring included), `isset()` and `unset()`; a property named dynamically (read,
-  written or unset) where property hooks may exist, and writing one the holder does not declare,
-  through `__set()`; iterating a `Traversable`; `yield`, `include`, `eval`; division by zero; a `match`
+  extensions or, with `exceptions.implicitThrows`, an implicit point; a static call on an
+  expression (`$x::m()`) also on the receiver's class, as `StaticCallHandler` walks it;
+  `$callback()`, from the callable's type or its `__invoke()`, and a closure made from a
+  first-class callable (`$o->run(...)`) as a call of its callee, with the closure call's
+  arguments; `ReflectionMethod::invoke()`; `ArrayAccess` reads, writes (destructuring
+  included), `isset()` and `unset()`; reading or writing a declared property where property
+  hooks may exist: its hook's `@throws`, or an implicit point when a subclass could add a hook
+  (`PropertyHookThrowPointsResolver`); a `TypeError` when the property's native type may refuse
+  the value; a property named dynamically (read, written or unset) where property hooks may
+  exist, and writing one the holder does not declare, through `__set()`; iterating a
+  `Traversable`; `yield`, `include`, `eval`; division by zero; a `match`
   without default whose arms do not cover the subject. A `@throws` tag on a statement replaces
   its points, and `catch` removes the points it handles, as `TryCatchHandler` does.
 - **Impure points**: calls and `new` with the purity PHPStan's reflection gives them, `echo`,
   `print`, `exit`, `yield`, `include`, `eval`, shell execution, `global`, `static`, superglobals,
-  static property access, property assignment and unset.
+  static property access, property assignment and unset, a `get` hook with side effects.
+
+Where property hooks may exist follows `getPhpVersion()`, which `PHP_VERSION_ID` guards narrow
+(`src/Scope/PhpVersionGuards.php`): `PHP_VERSION_ID` compared with an integer literal, with `!`,
+`&&` and `||`, in `if`/`elseif`/`else`, ternaries, the right side of `&&`/`||`, and after an
+`if` whose branches end with `return`, `throw`, `exit`, `break`, `continue` or an `if`/`else`
+that does. A guard the analysed versions decide is typed `true` or `false`, as PHPStan types it.
 
 Differences from PHPStan. The first ones come from Mago answering types by position, not by flow:
 
@@ -72,9 +84,16 @@ Differences from PHPStan. The first ones come from Mago answering types by posit
 - A `while` or `for` condition has one type, at its position. PHPStan also types it before the
   first iteration, so a loop whose condition is true on entry only (`$i = 1; while ($i) { … }`)
   is not seen as running at least once.
-- `PHP_VERSION_ID` guards do not narrow `getPhpVersion()`; the configured `phpVersion` range does.
-- A closure made from a first-class callable (`$f = $o->run(...)`) keeps no `@throws`: Mago's
-  callable types carry none, so `$f()` only gets the call's implicit throw point.
+- A `PHP_VERSION_ID` guard PHPStan narrows and the bridge does not read stays unnarrowed: the
+  constant through a variable (`$v = PHP_VERSION_ID`), `version_compare()`, `match`,
+  `switch (true)`, a branch that ends in a call to a `never` function.
+- A closure is replayed from the callee Mago names, whatever made it: PHPStan replays one from
+  `$o->m(...)`, `Foo::m(...)` or `f(...)`, but not from `$x::m(...)` (a plain `Closure` for it),
+  and the bridge does not replay `parent::m(...)` or `Closure::fromCallable()`. A partial
+  application (`$o->run(true, ?)`) keeps the signature Mago gives it, without the callee's
+  `@throws`.
+- `unset($o->property)` on a property a subclass could hook gets no implicit throw point;
+  PHPStan reports that unset as an error of its own.
 - PHPStan takes the method called on a union from the union's first member, so the order of
   the members decides which dynamic throw type extension applies. The order Mago gives is not
   always PHPStan's: on `\DateTime|Other` the bridge and PHPStan can disagree.
@@ -83,8 +102,8 @@ The others are PHPStan handlers the analyser does not redo:
 
 - A closure passed to a parameter that calls it at once (`array_map`, `usort`…): its throw
   and impure points stay in the closure, PHPStan adds them to the call.
-- No throw or impure point from property hooks (`get`/`set` of a hooked property), and no
-  `TypeError` throw point for a value a typed property may not accept.
+- Inside a property hook, `$this->property` is the backing value for PHPStan, not a hook call;
+  the bridge does not analyse hook bodies, but a closure written in one still counts it as a call.
 - `switch` and `match` exhaustiveness only counts constant and enum case values.
 
 ## Not supported
@@ -100,8 +119,8 @@ The others are PHPStan handlers the analyser does not redo:
   `getAnonymousFunctionReturnType` (native return type only). Dependency tracking (`track*Dependency()`) is a no-op: it feeds
   PHPStan's result cache.
 - `getFunction()` inside a property hook: the bridge has no reflection to build it from.
-- A trait method's visibility change in a `use` adaptation (`foo as protected`) is not applied
-  to the method node rules receive; an alias (`foo as bar`) is.
+- The `use` adaptations of a trait reached through another trait are not applied, only those
+  of the analysed class's own `use`.
 - Rules must be autoloadable from this repository (see `autoload-dev` in `composer.json`), from
   the analysed project's Composer autoloader or from an autoloader the config's `bootstrapFiles`
   register.
@@ -123,7 +142,7 @@ The others are PHPStan handlers the analyser does not redo:
 | `MissingReturnRule` | `ExecutionEndNode`: where a body may end, and whether it terminates there; `bin/compare.php` checks it lands on the lines of PHPStan's own `return.missing` |
 | `NeverReturnsRule` | the statement result of `ReturnStatementsNode`: `isAlwaysTerminating()` and exit points |
 | `UndeclaredThrowRule` | throw points, explicit and implicit, after `try`/`catch` |
-| `ImpureGetterRule` | impure points of a method body, property writes included |
+| `ImpureGetterRule` | impure points of a public method body, property writes and hook calls included; trait `use` visibility adaptations |
 | `ReturnAfterFinallyRule` | `getReturnStatementsAfterFinally()`: the returns a `finally` block runs before |
 
 ## Run

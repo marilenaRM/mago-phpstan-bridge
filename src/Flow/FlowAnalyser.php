@@ -26,16 +26,20 @@ use PHPStan\Reflection\ExtendedMethodReflection;
 use PHPStan\Reflection\FunctionReflection;
 use PHPStan\Reflection\ParametersAcceptor;
 use PHPStan\Reflection\ParametersAcceptorSelector;
+use PHPStan\Reflection\Php\PhpPropertyReflection;
 use PHPStan\Reflection\ReflectionProvider;
+use PHPStan\Type\ClosureType;
 use PHPStan\Type\Constant\ConstantIntegerType;
 use PHPStan\Type\DynamicFunctionThrowTypeExtension;
 use PHPStan\Type\DynamicMethodThrowTypeExtension;
 use PHPStan\Type\DynamicStaticMethodThrowTypeExtension;
 use PHPStan\Type\FileTypeMapper;
+use PHPStan\Type\MixedType;
 use PHPStan\Type\NeverType;
 use PHPStan\Type\ObjectType;
 use PHPStan\Type\Type;
 use PHPStan\Type\TypeCombinator;
+use PHPStan\Type\TypeUtils;
 use PHPStan\Type\UnionType;
 
 /**
@@ -757,8 +761,12 @@ final class FlowAnalyser
         return match (true) {
             $var instanceof Expr\PropertyFetch => [[$var->var, false], ...($var->name instanceof Expr ? [[$var->name, false]] : [])],
             $var instanceof Expr\StaticPropertyFetch => $var->class instanceof Expr ? [[$var->class, false]] : [],
-            // The array written to is read: $_SESSION['k'] = … accesses a superglobal.
-            $var instanceof Expr\ArrayDimFetch => [...($var->var instanceof Expr\Variable ? [[$var->var, false]] : $this->assignTarget($var->var)), ...(null === $var->dim ? [] : [[$var->dim, false]])],
+            // The array written to is read: $_SESSION['k'] = … accesses a superglobal, and
+            // $this->items[] = … reads the property (AssignHandler::prepareTarget()).
+            $var instanceof Expr\ArrayDimFetch => [
+                ...($var->var instanceof Expr\Variable || $var->var instanceof Expr\PropertyFetch || $var->var instanceof Expr\NullsafePropertyFetch ? [[$var->var, false]] : $this->assignTarget($var->var)),
+                ...(null === $var->dim ? [] : [[$var->dim, false]]),
+            ],
             $var instanceof Expr\Variable => $var->name instanceof Expr ? [[$var->name, false]] : [],
             $var instanceof Expr\List_ => array_merge(...array_map(
                 fn (?Node\ArrayItem $item): array => null === $item ? [] : [...(null === $item->key ? [] : [[$item->key, false]]), ...$this->assignTarget($item->value)],
@@ -902,6 +910,10 @@ final class FlowAnalyser
                 // PropertyFetchHandler: a property read by a dynamic name may run a get hook
                 $throw = $this->dynamicPropertyThrowPoints($expr);
                 break;
+            case $expr instanceof Expr\PropertyFetch || $expr instanceof Expr\NullsafePropertyFetch:
+                // PropertyFetchHandler: reading a declared property may run its get hook
+                [$throw, $impure] = $this->propertyHookPoints($expr);
+                break;
             case $expr instanceof Expr\Match_:
                 // MatchHandler
                 if (!$this->isExhaustive($expr)) {
@@ -919,7 +931,7 @@ final class FlowAnalyser
             $impure = [...$impure, ...$this->assign($expr)];
             $throw = [...$throw, ...($expr->var instanceof Expr\List_
                 ? $this->destructure($expr->var, $this->scope->getType($expr->expr), $inThrow)
-                : $this->writeThrowPoints($expr->var, $inThrow))];
+                : $this->writeThrowPoints($expr->var, $expr instanceof Expr\AssignOp ? $expr : $expr->expr, $inThrow))];
             if (($expr instanceof Expr\AssignOp\Div || $expr instanceof Expr\AssignOp\Mod) && !$this->scope->getType($expr->expr)->toNumber()->isSuperTypeOf(new ConstantIntegerType(0))->no()) {
                 $throw[] = ThrowPoint::createExplicit($this->scope, new ObjectType(\DivisionByZeroError::class), $expr, false);
             }
@@ -976,7 +988,7 @@ final class FlowAnalyser
                 $throwPoints = [...$throwPoints, ...$this->destructure($item->value, $offsetType, $inThrow)];
             } else {
                 $this->propertyWrite($item->value, new TypeExpr($offsetType), false);
-                $throwPoints = [...$throwPoints, ...$this->writeThrowPoints($item->value, $inThrow)];
+                $throwPoints = [...$throwPoints, ...$this->writeThrowPoints($item->value, new TypeExpr($offsetType), $inThrow)];
             }
         }
 
@@ -990,7 +1002,7 @@ final class FlowAnalyser
      *
      * @return list<ThrowPoint>
      */
-    private function writeThrowPoints(Expr $var, bool $inThrow): array
+    private function writeThrowPoints(Expr $var, Expr $assigned, bool $inThrow): array
     {
         if ($var instanceof Expr\List_) {
             return [];
@@ -1006,12 +1018,124 @@ final class FlowAnalyser
 
         $throwPoints = $var->name instanceof Expr ? $this->dynamicPropertyThrowPoints($var) : [];
         $holderType = $this->scope->getType($var->var);
-        $declared = $var->name instanceof Node\Identifier && $holderType->hasInstanceProperty($var->name->toString())->yes();
+        $name = $var->name instanceof Node\Identifier ? $var->name->toString() : null;
+        $declared = null !== $name && $holderType->hasInstanceProperty($name)->yes();
         if (!$declared && !$holderType->hasMethod('__set')->no()) {
             $throwPoints = [...$throwPoints, ...$this->throwPointsForCallOnType($holderType, '__set', $inThrow)];
         }
+        if (null === $name || !$declared) {
+            return $throwPoints;
+        }
 
-        return $throwPoints;
+        $declaringClass = $holderType->getInstanceProperty($name, new OutOfClassScope())->getDeclaringClass();
+        if (!$declaringClass->hasNativeProperty($name)) {
+            return $throwPoints;
+        }
+        $nativeProperty = $declaringClass->getNativeProperty($name);
+        if (!$this->acceptsAssigned($nativeProperty->getNativeType(), $this->scope->getType($assigned))) {
+            // AssignHandler: a value the property's native type may refuse is a TypeError
+            $throwPoints[] = ThrowPoint::createExplicit($this->scope, new ObjectType(\TypeError::class), $assigned, false);
+        }
+
+        return [...$throwPoints, ...$this->hookThrowPoints($var, $nativeProperty, 'set')];
+    }
+
+    /**
+     * AssignHandler: whether a property's native type surely takes the assigned value, without
+     * coercion; a mixed value is never sure.
+     */
+    private function acceptsAssigned(Type $nativeType, Type $assignedType): bool
+    {
+        if ($nativeType->isSuperTypeOf($assignedType)->yes()) {
+            return true;
+        }
+        if ($assignedType instanceof MixedType) {
+            return false;
+        }
+        foreach (TypeUtils::flattenTypes($assignedType->toCoercedArgumentType(true)) as $type) {
+            if (!$nativeType->accepts($type, true)->yes()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * PropertyFetchHandler: what reading a declared property may throw and do through its get
+     * hook, when property hooks may exist.
+     *
+     * @return array{list<ThrowPoint>, list<ImpurePoint>}
+     */
+    private function propertyHookPoints(Expr\PropertyFetch|Expr\NullsafePropertyFetch $fetch): array
+    {
+        if (!$fetch->name instanceof Node\Identifier || !$this->mayHaveHooks($fetch)) {
+            return [[], []];
+        }
+        $name = $fetch->name->toString();
+        $holderType = $this->scope->getType($fetch->var);
+        if ($fetch instanceof Expr\NullsafePropertyFetch) {
+            $holderType = TypeCombinator::removeNull($holderType);
+        }
+        // MutatingScope::getInstancePropertyReflection()
+        if ($holderType instanceof UnionType) {
+            $holderType = $holderType->filterTypes(static fn (Type $type): bool => $type->hasInstanceProperty($name)->yes());
+        }
+        if ($holderType instanceof NeverType || !$holderType->hasInstanceProperty($name)->yes()) {
+            return [[], []];
+        }
+        $declaringClass = $holderType->getInstanceProperty($name, new OutOfClassScope())->getDeclaringClass();
+        if (!$declaringClass->hasNativeProperty($name)) {
+            return [[], []];
+        }
+        $nativeProperty = $declaringClass->getNativeProperty($name);
+        $impure = [];
+        if ($nativeProperty->hasHook('get') && $nativeProperty->getHook('get')->hasSideEffects()->yes()) {
+            // NodeScopeResolver::getImpurePointsFromPropertyHook()
+            $impure[] = $this->impure($fetch, 'propertyHookCall', sprintf('call to get hook of property %s::$%s', $nativeProperty->getDeclaringClass()->getDisplayName(), $nativeProperty->getName()), true);
+        }
+
+        return [$this->hookThrowPoints($fetch, $nativeProperty, 'get'), $impure];
+    }
+
+    /**
+     * PropertyHookThrowPointsResolver: a hook throws what it declares; a property without the
+     * hook may still get one in a subclass unless it is private or final.
+     *
+     * @param 'get'|'set' $hookName
+     *
+     * @return list<ThrowPoint>
+     */
+    private function hookThrowPoints(Expr\PropertyFetch|Expr\NullsafePropertyFetch $fetch, PhpPropertyReflection $property, string $hookName): array
+    {
+        if (!$this->mayHaveHooks($fetch)) {
+            return [];
+        }
+        if (!$property->hasHook($hookName)) {
+            $declaringClass = $property->getDeclaringClass();
+            if ($property->isPrivate() || $property->isFinal()->yes() || $declaringClass->isFinal() || !$this->implicitThrows) {
+                return [];
+            }
+
+            return [ThrowPoint::createImplicit($this->scope, $fetch)];
+        }
+
+        $throwType = $property->getHook($hookName)->getThrowType();
+        if (null !== $throwType) {
+            return $throwType->isVoid()->yes() ? [] : [ThrowPoint::createExplicit($this->scope, $throwType, $fetch, true)];
+        }
+
+        return $this->implicitThrows ? [ThrowPoint::createImplicit($this->scope, $fetch)] : [];
+    }
+
+    /**
+     * Whether property hooks may exist for the analysed PHP version, as the handlers ask it.
+     */
+    private function mayHaveHooks(Expr $at): bool
+    {
+        $supportsPropertyHooks = $this->scope->withPhpVersionAt($at)->getPhpVersion()->supportsPropertyHooks();
+
+        return $this->checkWholePhpVersionRange ? !$supportsPropertyHooks->no() : $supportsPropertyHooks->yes();
     }
 
     /**
@@ -1021,11 +1145,7 @@ final class FlowAnalyser
      */
     private function dynamicPropertyThrowPoints(Expr\PropertyFetch|Expr\NullsafePropertyFetch $fetch): array
     {
-        $supportsPropertyHooks = $this->scope->getPhpVersion()->supportsPropertyHooks();
-
-        return ($this->checkWholePhpVersionRange ? !$supportsPropertyHooks->no() : $supportsPropertyHooks->yes())
-            ? [ThrowPoint::createImplicit($this->scope, $fetch)]
-            : [];
+        return $this->mayHaveHooks($fetch) ? [ThrowPoint::createImplicit($this->scope, $fetch)] : [];
     }
 
     /**
@@ -1071,13 +1191,17 @@ final class FlowAnalyser
             return $this->callableCall($call, $inThrow);
         }
 
+        $receiverThrow = $call instanceof Expr\StaticCall && $call->class instanceof Expr ? $this->staticReceiverThrowPoints($call, $inThrow) : [];
         $callee = $this->callee($call);
         if (null === $callee) {
             [$identifier, $description] = $call instanceof Expr\FuncCall ? ['functionCall', 'call to unknown function'] : ['methodCall', 'call to unknown method'];
 
             return [
                 [$this->impure($call, $identifier, $description, false)],
-                $this->implicitThrows ? [ThrowPoint::createImplicit($this->scope, $call)] : [],
+                // On `$x::m()`, StaticCallHandler leaves the throw points to the receiver's walk.
+                $call instanceof Expr\StaticCall && $call->class instanceof Expr
+                    ? $receiverThrow
+                    : ($this->implicitThrows ? [ThrowPoint::createImplicit($this->scope, $call)] : []),
                 false,
             ];
         }
@@ -1089,7 +1213,28 @@ final class FlowAnalyser
         $returnsNever = self::returnsExplicitNever($variant);
         $throwPoint = $this->callThrowPoint($callee, $variant, $call, $inThrow, $returnsNever);
 
-        return [$impure, null === $throwPoint ? [] : [$throwPoint], $returnsNever && !$this->mayShortCircuit($call)];
+        return [$impure, [...$receiverThrow, ...(null === $throwPoint ? [] : [$throwPoint])], $returnsNever && !$this->mayShortCircuit($call)];
+    }
+
+    /**
+     * StaticCallHandler on `$x::m()`: the call is also walked on the receiver's class, without
+     * arguments or position; a receiver of several classes may throw implicitly.
+     *
+     * @return list<ThrowPoint>
+     */
+    private function staticReceiverThrowPoints(Expr\StaticCall $call, bool $inThrow): array
+    {
+        \assert($call->class instanceof Expr);
+        $classType = $this->scope->getType($call->class);
+        $classNames = $classType->getObjectClassNames();
+        if (1 !== \count($classNames)) {
+            $classNames = $classType->getObjectTypeOrClassStringObjectType()->getObjectClassNames();
+        }
+        if (1 !== \count($classNames)) {
+            return [ThrowPoint::createImplicit($this->scope, $call)];
+        }
+
+        return $this->call(new Expr\StaticCall(new Node\Name\FullyQualified($classNames[0]), $call->name), $inThrow)[1];
     }
 
     /**
@@ -1127,7 +1272,49 @@ final class FlowAnalyser
         }
         $throw[] = ThrowPoint::createImplicit($this->scope, $call);
 
+        $replayed = $this->replayClosureOrigins($call, $nameType, $inThrow);
+        if (null !== $replayed) {
+            // The callee's throw points depend on the arguments; the closure's impure points stay.
+            [$throw, $replayedNever] = $replayed;
+            $returnsNever = $returnsNever || $replayedNever;
+        }
+
         return [$impure, $throw, $returnsNever];
+    }
+
+    /**
+     * ClosureOriginCallReplay: calling a closure made from a function or method calls that
+     * callee, so the call takes the callee's throw points, with the closure call's arguments.
+     * Null when a member of the type is not such a closure.
+     *
+     * @return array{list<ThrowPoint>, bool}|null the throw points, and whether every callee never returns
+     */
+    private function replayClosureOrigins(Expr\FuncCall $call, Type $calleeType, bool $inThrow): ?array
+    {
+        $origins = [];
+        $throw = [];
+        $returnsNever = true;
+        foreach ($calleeType instanceof UnionType ? $calleeType->getTypes() : [$calleeType] as $member) {
+            $origin = $member instanceof ClosureType ? $member->getOrigin() : null;
+            if (null === $origin) {
+                return null;
+            }
+            foreach ($origins as $seen) {
+                if ($seen->equals($origin)) {
+                    continue 2;
+                }
+            }
+            $replay = $origin->createCall($call, $member);
+            if (!$replay instanceof Expr\FuncCall && !$replay instanceof Expr\MethodCall && !$replay instanceof Expr\StaticCall) {
+                return null;
+            }
+            $origins[] = $origin;
+            [, $replayThrow, $replayNever] = $this->call($replay, $inThrow);
+            $throw = [...$throw, ...$replayThrow];
+            $returnsNever = $returnsNever && $replayNever;
+        }
+
+        return [] === $origins ? null : [$throw, $returnsNever];
     }
 
     /**
@@ -1418,7 +1605,7 @@ final class FlowAnalyser
     }
 
     /**
-     * @param 'betweenPhpTags'|'die'|'echo'|'eval'|'exit'|'functionCall'|'global'|'include'|'methodCall'|'new'|'print'|'propertyAssign'|'propertyAssignByRef'|'propertyUnset'|'require'|'shellExec'|'static'|'staticPropertyAccess'|'superglobal'|'yield'|'yieldFrom' $identifier
+     * @param 'betweenPhpTags'|'die'|'echo'|'eval'|'exit'|'functionCall'|'global'|'include'|'methodCall'|'new'|'print'|'propertyAssign'|'propertyAssignByRef'|'propertyHookCall'|'propertyUnset'|'require'|'shellExec'|'static'|'staticPropertyAccess'|'superglobal'|'yield'|'yieldFrom' $identifier
      */
     private function impure(Node $node, string $identifier, string $description, bool $certain): ImpurePoint
     {

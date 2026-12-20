@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MagoPhpstanBridge\Scope;
 
 use MagoPhpstanBridge\Type\TypeMapper;
+use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Expr\ArrowFunction;
 use PhpParser\Node\Expr\Closure;
@@ -19,6 +20,7 @@ use PHPStan\Reflection\ClassReflection;
 use PHPStan\Reflection\Php\PhpFunctionFromParserNodeReflection;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Type\Constant\ConstantIntegerType;
+use PHPStan\Type\Constant\ConstantBooleanType;
 use PHPStan\Type\MixedType;
 use PHPStan\Type\NeverType;
 use PHPStan\Type\ThisType;
@@ -39,6 +41,8 @@ final class MagoScope extends UnsupportedScope
 
     /** @var non-empty-string|null */
     private readonly ?string $namespace;
+
+    private ?Node $versionNode = null;
 
     /** @var non-empty-string|null */
     private readonly ?string $className;
@@ -72,12 +76,23 @@ final class MagoScope extends UnsupportedScope
     }
 
     /**
-     * The PHP version PHPStan is configured for. Unlike PHPStan, a `PHP_VERSION_ID` guard
-     * around the node or a configured version range does not narrow it.
+     * The scope a node sees for `getPhpVersion()`: the `PHP_VERSION_ID` guards around it narrow it.
+     */
+    public function withPhpVersionAt(Node $node): self
+    {
+        $scope = clone $this;
+        $scope->versionNode = $node;
+
+        return $scope;
+    }
+
+    /**
+     * The configured version range, else the analysed version, as the `PHP_VERSION_ID` guards
+     * around the node leave it.
      */
     public function getPhpVersion(): PhpVersions
     {
-        return new PhpVersions($this->phpVersionId);
+        return new PhpVersions(null === $this->versionNode ? $this->phpVersionId : PhpVersionGuards::at($this->versionNode, $this->phpVersionId));
     }
 
     public function getFile(): string
@@ -216,14 +231,19 @@ final class MagoScope extends UnsupportedScope
         if ($node instanceof TypeExpr) {
             return $node->getExprType();
         }
+        $versionCondition = PhpVersionGuards::conditionValue($node);
+        if (null !== $versionCondition) {
+            return new ConstantBooleanType($versionCondition);
+        }
 
         $type = $this->types->at($node->getStartFilePos(), $node->getEndFilePos() + 1);
 
-        if (null === $type) {
-            $type = new MixedType();
-        } elseif ($node instanceof Variable && 'this' === $node->name && null !== $classReflection = $this->getClassReflection()) {
-            // As PHPStan types it; Mago types `$this` in a trait as the trait itself.
+        if ($node instanceof Variable && 'this' === $node->name && null !== $classReflection = $this->getClassReflection()) {
+            // As PHPStan types it; Mago types `$this` in a trait as the trait itself, and does
+            // not always type it as the holder of a property fetch.
             $type = new ThisType($classReflection);
+        } elseif (null === $type) {
+            $type = new MixedType();
         } else {
             $type = $this->mapper->toPhpstan($type);
         }
