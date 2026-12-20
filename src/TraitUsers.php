@@ -7,6 +7,9 @@ namespace MagoPhpstanBridge;
 use Mago\Sdk\Analyzer\Codebase;
 use Mago\Sdk\Analyzer\Metadata\ClassLikeKind;
 use Mago\Sdk\Analyzer\Metadata\ClassLikeMetadata;
+use PhpParser\Node;
+use PhpParser\NodeFinder;
+use PHPStan\Parser\Parser;
 use PHPStan\Reflection\ReflectionProvider;
 
 /**
@@ -22,12 +25,16 @@ final class TraitUsers
     /** @var array<string, true>|null normalized paths of the files PHPStan would analyse */
     private ?array $analysedFiles = null;
 
+    /** @var array<string, list<Node\Stmt\TraitUse>> by lowercased class name */
+    private array $traitUses = [];
+
     /**
      * @param \Closure(): list<string> $findAnalysedFiles
      */
     public function __construct(
         private readonly ReflectionProvider $reflectionProvider,
         private readonly \Closure $findAnalysedFiles,
+        private readonly Parser $parser,
     ) {
     }
 
@@ -98,25 +105,52 @@ final class TraitUsers
     }
 
     /**
-     * The aliases $className gives $traitName's methods, as its `use` adaptations declare them.
+     * The `use` adaptations that apply to a trait in a class, as TraitUseHandler collects them:
+     * those of the class's `use` statements naming the trait, without a trait or for that trait.
+     * A trait reached through another trait gets none.
      *
-     * @return array<string, string> lowercased method name => alias
+     * @return list<Node\Stmt\TraitUseAdaptation\Alias>
      */
-    public function methodAliases(string $className, string $traitName): array
+    public function aliasAdaptations(string $className, string $traitName): array
+    {
+        $uses = $this->traitUses[strtolower($className)] ??= $this->findTraitUses($className);
+
+        $adaptations = [];
+        foreach ($uses as $use) {
+            $names = array_map(static fn (Node\Name $name): string => strtolower($name->toString()), $use->traits);
+            if (!\in_array(strtolower($traitName), $names, true)) {
+                continue;
+            }
+            foreach ($use->adaptations as $adaptation) {
+                if ($adaptation instanceof Node\Stmt\TraitUseAdaptation\Alias
+                    && (null === $adaptation->trait || 0 === strcasecmp($adaptation->trait->toString(), $traitName))) {
+                    $adaptations[] = $adaptation;
+                }
+            }
+        }
+
+        return $adaptations;
+    }
+
+    /**
+     * @return list<Node\Stmt\TraitUse> the `use` statements of a class, from its file
+     */
+    private function findTraitUses(string $className): array
     {
         if (!$this->reflectionProvider->hasClass($className)) {
             return [];
         }
-
-        $aliases = [];
-        foreach ($this->reflectionProvider->getClass($className)->getNativeReflection()->getTraitAliases() as $alias => $traitMethod) {
-            [$trait, $method] = explode('::', $traitMethod, 2) + [1 => ''];
-            if (strtolower($trait) === strtolower($traitName)) {
-                $aliases[strtolower($method)] = $alias;
-            }
+        $file = $this->reflectionProvider->getClass($className)->getFileName();
+        if (null === $file) {
+            return [];
         }
 
-        return $aliases;
+        $classLike = (new NodeFinder())->findFirst(
+            $this->parser->parseFile($file),
+            // An anonymous class leaves namespacedName uninitialised.
+            static fn (Node $node): bool => $node instanceof Node\Stmt\ClassLike && isset($node->namespacedName) && 0 === strcasecmp($node->namespacedName->toString(), $className),
+        );
+        return $classLike instanceof Node\Stmt\ClassLike ? $classLike->getTraitUses() : [];
     }
 
     private function usesDirectly(string $className, string $trait): bool

@@ -123,3 +123,28 @@ final class AliasesCounting
         getNext as getIncremented;
     }
 }
+
+// PHPStan analyses getNext() as protected: the public-getter rule skips it.
+final class HidesCounting
+{
+    use Counting {
+        getNext as protected;
+    }
+}
+
+// The alias is the method analysed, with the visibility the same adaptation sets.
+final class HidesAliasedCounting
+{
+    use Counting {
+        getNext as private getHidden;
+    }
+}
+
+// Both adaptations apply to the one analysed method: protected getVisible().
+final class SplitsCountingAdaptations
+{
+    use Counting {
+        getNext as protected;
+        getNext as getVisible;
+    }
+}

@@ -9,11 +9,13 @@ use Mago\Sdk\Analyzer\Type\ArrayKey;
 use Mago\Sdk\Analyzer\Type\ArrayKeyKind;
 use Mago\Sdk\Analyzer\Type as MagoType;
 use Mago\Sdk\Analyzer\Type\AtomicType;
+use Mago\Sdk\Analyzer\Type\CallableSignature;
 use Mago\Sdk\Analyzer\Type\CallableType as MagoCallableType;
 use Mago\Sdk\Analyzer\Type\ClassLikeStringType;
 use Mago\Sdk\Analyzer\Type\EnumType;
 use Mago\Sdk\Analyzer\Type\FloatType as MagoFloatType;
 use Mago\Sdk\Analyzer\Type\FloatTypeKind;
+use Mago\Sdk\Analyzer\Type\FunctionLikeKind;
 use Mago\Sdk\Analyzer\Type\IntegerType as MagoIntegerType;
 use Mago\Sdk\Analyzer\Type\IntegerTypeKind;
 use Mago\Sdk\Analyzer\Type\KeyedArrayType;
@@ -26,9 +28,12 @@ use Mago\Sdk\Analyzer\Type\SimpleAtomicType;
 use Mago\Sdk\Analyzer\Type\SimpleAtomicTypeKind;
 use Mago\Sdk\Analyzer\Type\StringLiteralKind;
 use Mago\Sdk\Analyzer\Type\StringType as MagoStringType;
+use PhpParser\Node\Name;
 use PHPStan\Reflection\Callables\SimpleImpurePoint;
+use PHPStan\Reflection\InitializerExprTypeResolver;
 use PHPStan\Reflection\Native\NativeParameterReflection;
 use PHPStan\Reflection\PassedByReference;
+use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\TrinaryLogic;
 use PHPStan\Type\Accessory\AccessoryArrayListType;
 use PHPStan\Type\Accessory\AccessoryNonEmptyStringType;
@@ -38,6 +43,7 @@ use PHPStan\Type\ArrayType;
 use PHPStan\Type\BooleanType;
 use PHPStan\Type\CallableType;
 use PHPStan\Type\ClassStringType;
+use PHPStan\Type\ClosureOrigin;
 use PHPStan\Type\ClosureType;
 use PHPStan\Type\Constant\ConstantArrayTypeBuilder;
 use PHPStan\Type\Constant\ConstantBooleanType;
@@ -69,6 +75,12 @@ final class TypeMapper
 {
     /** @var array<string, int> */
     private array $unmapped = [];
+
+    public function __construct(
+        private readonly ReflectionProvider $reflectionProvider,
+        private readonly InitializerExprTypeResolver $initializerExprTypeResolver,
+    ) {
+    }
 
     public function toPhpstan(MagoType $type): Type
     {
@@ -234,6 +246,11 @@ final class TypeMapper
             $returnType = new NeverType(true);
         }
 
+        $firstClassCallable = $signature->closure ? $this->firstClassCallable($signature, \count($parameters)) : null;
+        if (null !== $firstClassCallable) {
+            return $firstClassCallable;
+        }
+
         if ($signature->pure && $returnType->isVoid()->yes()) {
             // A pure callable that returns nothing is a contradiction PHPStan resolves to an error type.
             return new ErrorType();
@@ -242,6 +259,45 @@ final class TypeMapper
         return $signature->closure
             ? new ClosureType($parameters, $returnType, $variadic, impurePoints: $signature->pure ? [] : [new SimpleImpurePoint('functionCall', 'call to a Closure', false)])
             : new CallableType($parameters, $returnType, $variadic, isPure: $signature->pure ? TrinaryLogic::createYes() : null);
+    }
+
+    /**
+     * A closure Mago knows comes from a function or method (`$o->run(...)`): PHPStan builds it
+     * from the callee's reflection, with the callee's throw points and an origin a call of the
+     * closure replays (InitializerExprTypeResolver::createFirstClassCallable()). A partial
+     * application, whose parameters differ from the callee's, keeps the Mago signature.
+     */
+    private function firstClassCallable(CallableSignature $signature, int $parameterCount): ?Type
+    {
+        $source = $signature->source;
+        if (null === $source) {
+            return null;
+        }
+
+        if (FunctionLikeKind::Function_ === $source->kind) {
+            $name = new Name($source->name);
+            if (!$this->reflectionProvider->hasFunction($name, null)) {
+                return null;
+            }
+            $function = $this->reflectionProvider->getFunction($name, null);
+            $origin = ClosureOrigin::forFunction($function->getName());
+        } elseif (FunctionLikeKind::Method === $source->kind && null !== $source->class && $this->reflectionProvider->hasClass($source->class)) {
+            $class = $this->reflectionProvider->getClass($source->class);
+            if (!$class->hasNativeMethod($source->name)) {
+                return null;
+            }
+            $function = $class->getNativeMethod($source->name);
+            $origin = ClosureOrigin::forMethod(new ObjectType($class->getName()), $function->getName(), $function->isStatic());
+        } else {
+            return null;
+        }
+
+        $variants = $function->getVariants();
+        if (1 !== \count($variants) || \count($variants[0]->getParameters()) !== $parameterCount) {
+            return null;
+        }
+
+        return $this->initializerExprTypeResolver->createFirstClassCallable($function, $variants, false, null, [], $origin);
     }
 
     private function unknown(AtomicType $atomic): Type

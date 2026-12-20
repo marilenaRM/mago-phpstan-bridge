@@ -26,7 +26,8 @@ final class ImpureGetterRule implements Rule
 
     public function processNode(Node $node, Scope $scope): array
     {
-        if (1 !== preg_match('/^(get|is)[A-Z]/', $node->getMethodName())) {
+        // Only a public getter is someone else's to call without expecting side effects.
+        if (!$node->getClassMethod()->isPublic() || 1 !== preg_match('/^(get|is)[A-Z]/', $node->getMethodName())) {
             return [];
         }
 

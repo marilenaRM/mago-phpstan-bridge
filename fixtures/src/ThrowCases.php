@@ -177,3 +177,58 @@ final class DynamicProperty
         return $object->$name;
     }
 }
+
+final class Runner
+{
+    /** @throws ($fail is true ? \RuntimeException : void) */
+    public function run(bool $fail): void
+    {
+        if ($fail) {
+            throw new \RuntimeException();
+        }
+    }
+
+    /** @throws \LogicException */
+    public static function check(): void
+    {
+        throw new \LogicException();
+    }
+}
+
+final class FirstClassCallables
+{
+    public function methodCallable(Runner $runner): void
+    {
+        $run = $runner->run(...);
+        $run(true);
+    }
+
+    public function quietCallable(Runner $runner): void
+    {
+        $run = $runner->run(...);
+        $run(false);
+    }
+
+    public function staticCallable(): void
+    {
+        $check = Runner::check(...);
+        $check();
+    }
+
+    public function staticOnObject(Runner $runner): void
+    {
+        $runner::check();
+    }
+
+    /** @throws void */
+    public function staticOnString(string $class): void
+    {
+        $class::check();
+    }
+
+    public function functionCallable(): void
+    {
+        $throws = conditionalThrow(...);
+        $throws(true);
+    }
+}

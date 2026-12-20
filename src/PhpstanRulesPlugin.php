@@ -17,7 +17,9 @@ use MagoPhpstanBridge\Node\ReturnStatementsNodeFactory;
 use MagoPhpstanBridge\Scope\ExpressionTypes;
 use MagoPhpstanBridge\Scope\FunctionReflectionFactory;
 use MagoPhpstanBridge\Scope\MagoScope;
+use MagoPhpstanBridge\Scope\PhpVersionGuards;
 use MagoPhpstanBridge\Type\TypeMapper;
+use PhpParser\Modifiers;
 use PhpParser\Node;
 use PhpParser\NodeTraverser;
 use PHPStan\Node\ClosureReturnStatementsNode;
@@ -43,8 +45,6 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
 {
     public const UNSUPPORTED_CODE = 'MagoBridgeUnsupported';
 
-    private readonly TypeMapper $mapper;
-
     /** Whether a rule listens to the ReturnStatementsNode or ExecutionEndNode the bridge builds, which costs a flow analysis. */
     private readonly bool $buildsReturnStatements;
 
@@ -58,9 +58,9 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         private readonly FunctionReflectionFactory $functionReflectionFactory,
         private readonly TraitUsers $traitUsers,
         private readonly ReturnStatementsNodeFactory $returnStatementsNodeFactory,
-        private readonly Type $phpVersionId,
+        private readonly PhpVersionGuards $phpVersions,
+        private readonly TypeMapper $mapper,
     ) {
-        $this->mapper = new TypeMapper();
         $this->buildsReturnStatements = [] !== array_filter(
             $rules,
             static fn (Rule $rule): bool => is_a(MethodReturnStatementsNode::class, $rule->getNodeType(), true)
@@ -105,6 +105,9 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             return;
         }
         $ast = $this->parser->parseString($source->contents);
+        if (str_contains($source->contents, 'PHP_VERSION_ID')) {
+            $this->phpVersions->annotate($ast);
+        }
 
         $types = ExpressionTypes::fromAnalysis($context->analysis);
         $scopeFor = fn (?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function, Node\Expr\Closure|Node\Expr\ArrowFunction|null $anonymousFunction = null): MagoScope => new MagoScope(
@@ -117,11 +120,11 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             $traitName,
             $function,
             $this->functionReflectionFactory,
-            $this->phpVersionId,
+            $this->phpVersions->getDefault(),
             $anonymousFunction,
         );
         $onNode = function (Node $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function, Node\Expr\Closure|Node\Expr\ArrowFunction|null $anonymousFunction) use ($context, $source, $scopeFor): void {
-            $this->dispatch($node, $context, $source->contents, $scopeFor($namespace, $className, $traitName, $function, $anonymousFunction));
+            $this->dispatch($node, $context, $source->contents, $scopeFor($namespace, $className, $traitName, $function, $anonymousFunction)->withPhpVersionAt($node));
 
             // What PHPStan's ClassMethodHandler, FunctionHandler and ClosureProcessor emit after the body;
             // the order is not a rule's concern. Inside a closure, getFunction() stays the enclosing one.
@@ -169,7 +172,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             foreach ($this->traitUsers->usingClasses($context->codebase, $traitName) as $className) {
                 $takesMethod = fn (string $method): bool => $this->traitUsers->takesMethodFromTrait($className, $traitName, $method);
                 (new NodeTraverser(ContextVisitor::inTrait($onNode, $nameAnonymousClass, $traitName, $className, $takesMethod)))->traverse(
-                    self::withAliases($trait->stmts, $this->traitUsers->methodAliases($className, $traitName)),
+                    self::withAdaptations($trait->stmts, $this->traitUsers->aliasAdaptations($className, $traitName)),
                 );
             }
         }
@@ -241,23 +244,45 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
     }
 
     /**
-     * TraitUseHandler: a method the class takes under an alias (`use T { foo as bar; }`) is
-     * analysed under that name, once.
+     * TraitUseHandler: a method a `use` adaptation changes is cloned, with the visibility it
+     * sets (`foo as protected`) and under the alias it gives (`foo as bar`); the last
+     * adaptation of a method wins for each.
      *
-     * @param array<Node\Stmt>       $stmts
-     * @param array<string, string> $aliases lowercased method name => alias
+     * @param array<Node\Stmt>                            $stmts
+     * @param list<Node\Stmt\TraitUseAdaptation\Alias> $adaptations
      *
      * @return array<Node\Stmt>
      */
-    private static function withAliases(array $stmts, array $aliases): array
+    private static function withAdaptations(array $stmts, array $adaptations): array
     {
+        $modifiers = [];
+        $names = [];
+        foreach ($adaptations as $adaptation) {
+            $method = $adaptation->method->toLowerString();
+            if (null !== $adaptation->newModifier) {
+                $modifiers[$method] = $adaptation->newModifier;
+            }
+            if (null !== $adaptation->newName) {
+                $names[$method] = $adaptation->newName;
+            }
+        }
+
         foreach ($stmts as $i => $stmt) {
-            if (!$stmt instanceof Node\Stmt\ClassMethod || !isset($aliases[$stmt->name->toLowerString()])) {
+            if (!$stmt instanceof Node\Stmt\ClassMethod) {
+                continue;
+            }
+            $name = $stmt->name->toLowerString();
+            if (!isset($modifiers[$name]) && !isset($names[$name])) {
                 continue;
             }
             $method = clone $stmt;
-            $method->setAttribute('originalTraitMethodName', $stmt->name->toLowerString());
-            $method->name = new Node\Identifier($aliases[$stmt->name->toLowerString()], $stmt->name->getAttributes());
+            if (isset($modifiers[$name])) {
+                $method->flags = $method->flags & ~Modifiers::VISIBILITY_MASK | $modifiers[$name];
+            }
+            if (isset($names[$name])) {
+                $method->setAttribute('originalTraitMethodName', $name);
+                $method->name = new Node\Identifier($names[$name]->toString(), $stmt->name->getAttributes());
+            }
             $stmts[$i] = $method;
         }
 

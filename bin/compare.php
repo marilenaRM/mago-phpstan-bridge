@@ -18,12 +18,18 @@ $phpstan = [];
 // be ignored: example.missingReturn must land on the same lines as return.missing, which is
 // checked below.
 $ownIdentifiers = ['return.missing', 'return.never'];
+// PHPStan's own errors the fixtures trigger as a side effect and that cannot be ignored: hooks
+// need PHP 8.4, which the analysed range starts below.
+$skippedIdentifiers = ['property.hooksNotSupported'];
 $own = [];
 $relative = static fn (string $path): string => str_replace(dirname($fixtures, 2).'/', '', (string) realpath($fixtures.'/'.$path) ?: $path);
 foreach (json_decode(implode("\n", $out), true, flags: JSON_THROW_ON_ERROR)['files'] as $file => $data) {
     $file = preg_replace('/ \(in context of .*\)$/', '', $file);
     foreach ($data['messages'] as $message) {
         $identifier = $message['identifier'] ?? '?';
+        if (\in_array($identifier, $skippedIdentifiers, true)) {
+            continue;
+        }
         if (\in_array($identifier, $ownIdentifiers, true)) {
             $own[$identifier][] = sprintf('%s:%d', $relative($file), $message['line']);
 
