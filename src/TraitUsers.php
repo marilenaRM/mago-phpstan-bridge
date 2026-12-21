@@ -25,6 +25,11 @@ final class TraitUsers
     /** @var array<string, true>|null normalized paths of the files PHPStan would analyse */
     private ?array $analysedFiles = null;
 
+    /** @var array<string, list<ClassLikeMetadata>>|null lowercased trait name => class-likes using it, for $usersGeneration */
+    private ?array $usersByTrait = null;
+
+    private ?int $usersGeneration = null;
+
     /** @var array<string, list<Node\Stmt\TraitUse>> by lowercased class name */
     private array $traitUses = [];
 
@@ -43,7 +48,22 @@ final class TraitUsers
      */
     public function usingClasses(Codebase $codebase, string $traitName): array
     {
-        /** @var array<string, list<ClassLikeMetadata>> $usersByTrait lowercased trait name => class-likes using it */
+        return $this->collect($this->usersByTrait($codebase), strtolower($traitName), []);
+    }
+
+    /**
+     * Built once per codebase generation: fetching every class-like, vendor included, for each
+     * trait cost seconds on a real project.
+     *
+     * @return array<string, list<ClassLikeMetadata>>
+     */
+    private function usersByTrait(Codebase $codebase): array
+    {
+        $generation = self::generation($codebase);
+        if (null !== $this->usersByTrait && null !== $generation && $generation === $this->usersGeneration) {
+            return $this->usersByTrait;
+        }
+
         $usersByTrait = [];
         foreach ($codebase->getMultipleClassLikes($codebase->getClassLikeNames()) as $classLike) {
             if (null === $classLike) {
@@ -55,7 +75,23 @@ final class TraitUsers
             }
         }
 
-        return $this->collect($usersByTrait, strtolower($traitName), []);
+        $this->usersGeneration = $generation;
+
+        return $this->usersByTrait = $usersByTrait;
+    }
+
+    /**
+     * The generation the worker's metadata cache belongs to: Mago bumps it when the codebase
+     * changes. The SDK does not expose it, so it is read from the codebase's cache; null, and
+     * no memo, if that internal shape changes.
+     */
+    private static function generation(Codebase $codebase): ?int
+    {
+        try {
+            return (fn (): int => $this->cache->generation)->call($codebase);
+        } catch (\Error) {
+            return null;
+        }
     }
 
     /**
