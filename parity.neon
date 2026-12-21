@@ -1,0 +1,11 @@
+# Include after a project's PHPStan configuration to run only the rules the bridge runs
+# (with --autoload-file=parity-autoload.php when the bridge is not one of the project's dependencies):
+#   includes: [phpstan.neon, vendor/marilena/mago-phpstan-bridge/parity.neon]
+parameters:
+    # The ignore comments and ignoreErrors entries of the rules left out would all be reported as unmatched.
+    reportUnmatchedIgnoredErrors: false
+
+services:
+    registry:
+        class: MagoPhpstanBridge\ParityRegistry
+        autowired: [PHPStan\Rules\Registry]

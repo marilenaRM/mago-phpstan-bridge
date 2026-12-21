@@ -9,6 +9,13 @@ parameters:
         -
             identifier: phpstanApi.interface
             path: src/Scope/UnsupportedScope.php
+        # Runs only the bridged rules in PHPStan, for parity; the registry has no public extension point.
+        -
+            identifier: phpstanApi.interface
+            path: src/ParityRegistry.php
+        -
+            identifier: phpstanApi.method
+            path: src/ParityRegistry.php
         # Builds getFunction()'s reflection as PHPStan's own handlers do; there is no public API for it.
         -
             identifier: phpstanApi.method

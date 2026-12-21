@@ -177,6 +177,28 @@ environment = { MAGO_PHPSTAN_CONFIG = "/path/to/phpstan.neon" }
 Set `MAGO_PHPSTAN_BRIDGE_DEBUG=/path/to/log` to log, per file, type lookups that found no Mago
 type and Mago types mapped to `mixed`.
 
+The bridge also works as a Composer dependency of the analysed project (not on Packagist yet: add the
+GitHub repository to `repositories`); the command is then
+`["php", "vendor/marilena/mago-phpstan-bridge/worker.php"]`.
+
+`php worker.php --list`, with `MAGO_PHPSTAN_CONFIG` set and from the project root, prints as JSON the
+paths PHPStan analyses, its level, the rules the bridge runs and those it leaves out, with the reason.
+[mago-migrate](https://github.com/marilenaRM/mago-migrate) reads it to write the `mago.toml`.
+
+### Comparing with PHPStan on a project
+
+`parity.neon` makes PHPStan run only the rules the bridge runs: include it after the project's
+configuration. When the bridge is not one of the project's dependencies, pass
+`--autoload-file=parity-autoload.php` so PHPStan finds its registry.
+
+```neon
+includes:
+    - phpstan.neon
+    - vendor/marilena/mago-phpstan-bridge/parity.neon
+```
+
+`mago-migrate parity phpstan` runs both tools this way and compares their findings.
+
 ## License
 
 MIT
