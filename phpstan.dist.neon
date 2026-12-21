@@ -83,3 +83,13 @@ parameters:
         -
             identifier: phpstanApi.instanceofAssumption
             path: examples/Rule/*
+        # The side effects PHPStan's own extensions describe a call with (mb_* encodings, preg_*);
+        # its handlers ask this registry, which has no public counterpart.
+        -
+            identifier: phpstanApi.classConstant
+            message: '#DynamicSideEffectsExtensionRegistry::class#'
+            path: src/Flow/FlowAnalyser.php
+        # The nodes PHPStan dispatches a first-class callable as; they have no public constructor.
+        -
+            identifier: phpstanApi.constructor
+            path: src/PhpstanRulesPlugin.php

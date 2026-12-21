@@ -25,9 +25,13 @@ use PhpParser\NodeTraverser;
 use PHPStan\Node\ClosureReturnStatementsNode;
 use PHPStan\Node\ExecutionEndNode;
 use PHPStan\Node\FileNode;
+use PHPStan\Node\FunctionCallableNode;
 use PHPStan\Node\FunctionReturnStatementsNode;
+use PHPStan\Node\InstantiationCallableNode;
+use PHPStan\Node\MethodCallableNode;
 use PHPStan\Node\MethodReturnStatementsNode;
 use PHPStan\Node\ReturnStatementsNode;
+use PHPStan\Node\StaticMethodCallableNode;
 use PHPStan\Parser\Parser;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Rules\LineRuleError;
@@ -105,6 +109,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             return;
         }
         $ast = $this->parser->parseString($source->contents);
+        $ignores = LocalIgnores::fromAst($ast);
         if (str_contains($source->contents, 'PHP_VERSION_ID')) {
             $this->phpVersions->annotate($ast);
         }
@@ -123,8 +128,8 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             $this->phpVersions->getDefault(),
             $anonymousFunction,
         );
-        $onNode = function (Node $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function, Node\Expr\Closure|Node\Expr\ArrowFunction|null $anonymousFunction) use ($context, $source, $scopeFor): void {
-            $this->dispatch($node, $context, $source->contents, $scopeFor($namespace, $className, $traitName, $function, $anonymousFunction)->withPhpVersionAt($node));
+        $onNode = function (Node $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function, Node\Expr\Closure|Node\Expr\ArrowFunction|null $anonymousFunction) use ($context, $source, $scopeFor, $ignores): void {
+            $this->dispatch($node, $context, $source->contents, $ignores, $scopeFor($namespace, $className, $traitName, $function, $anonymousFunction)->withPhpVersionAt($node));
 
             // What PHPStan's ClassMethodHandler, FunctionHandler and ClosureProcessor emit after the body;
             // the order is not a rule's concern. Inside a closure, getFunction() stays the enclosing one.
@@ -139,10 +144,10 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
                     [$executionEnds, $returnStatements] = [[], null];
                 }
                 foreach ($executionEnds as $executionEnd) {
-                    $this->runRules($executionEnd, $context, $source->contents, $bodyScope);
+                    $this->runRules($executionEnd, $context, $source->contents, $ignores, $bodyScope);
                 }
                 if (null !== $returnStatements) {
-                    $this->runRules($returnStatements, $context, $source->contents, $bodyScope);
+                    $this->runRules($returnStatements, $context, $source->contents, $ignores, $bodyScope);
                 }
             }
         };
@@ -156,7 +161,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         };
 
         // Rules on PHPStan's FileNode get the whole file as one node.
-        $this->runRules(new FileNode($ast), $context, $source->contents, $scopeFor(null, null, null, null));
+        $this->runRules(new FileNode($ast), $context, $source->contents, $ignores, $scopeFor(null, null, null, null));
 
         $visitor = new ContextVisitor($onNode, $nameAnonymousClass);
         (new NodeTraverser($visitor))->traverse($ast);
@@ -190,9 +195,19 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         }
     }
 
-    private function dispatch(Node $node, AfterFileAnalysisContext $context, string $contents, MagoScope $scope): void
+    private function dispatch(Node $node, AfterFileAnalysisContext $context, string $contents, LocalIgnores $ignores, MagoScope $scope): void
     {
-        $this->runRules($node, $context, $contents, $scope);
+        // NodeScopeResolver: a first-class callable reaches the rules as its *CallableNode, not as the call.
+        if ($node instanceof Node\Expr\CallLike && !$node instanceof Node\Expr\NullsafeMethodCall && $node->isFirstClassCallable()) {
+            $node = match (true) {
+                $node instanceof Node\Expr\FuncCall => new FunctionCallableNode($node->name, $node),
+                $node instanceof Node\Expr\MethodCall => new MethodCallableNode($node->var, $node->name, $node),
+                $node instanceof Node\Expr\StaticCall => new StaticMethodCallableNode($node->class, $node->name, $node),
+                $node instanceof Node\Expr\New_ && !$node->class instanceof Node\Stmt\Class_ => new InstantiationCallableNode($node->class, $node),
+                default => $node,
+            };
+        }
+        $this->runRules($node, $context, $contents, $ignores, $scope);
 
         // Like PHPStan's NodeScopeResolver: `$a?->b()` also reaches MethodCall rules
         // (and `$a?->b` PropertyFetch rules), with `$a` no longer nullable.
@@ -206,11 +221,11 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
         }
 
         if (null !== $nonNullScope) {
-            $this->runRules($node, $context, $contents, $nonNullScope);
+            $this->runRules($node, $context, $contents, $ignores, $nonNullScope);
         }
     }
 
-    private function runRules(Node $node, AfterFileAnalysisContext $context, string $contents, MagoScope $scope): void
+    private function runRules(Node $node, AfterFileAnalysisContext $context, string $contents, LocalIgnores $ignores, MagoScope $scope): void
     {
         foreach ($this->rules as $rule) {
             if (!is_a($node, $rule->getNodeType())) {
@@ -226,8 +241,12 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             }
 
             foreach ($errors as $error) {
-                $span = $error instanceof LineRuleError && -1 !== $error->getLine() && $error->getLine() !== $node->getStartLine()
-                    ? self::lineSpan($contents, $error->getLine())
+                $line = $error instanceof LineRuleError && -1 !== $error->getLine() ? $error->getLine() : $node->getStartLine();
+                if ($ignores->ignores($error, $line, $scope->isInTrait() ? (string) $scope->getClassReflection()?->getName() : '')) {
+                    continue;
+                }
+                $span = $line !== $node->getStartLine()
+                    ? self::lineSpan($contents, $line)
                     : new Span($node->getStartFilePos(), $node->getEndFilePos() + 1);
 
                 $context->report(Level::Error, $error->getIdentifier(), Issue::new($error->getMessage(), $span));

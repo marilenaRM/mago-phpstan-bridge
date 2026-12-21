@@ -10,6 +10,7 @@ use PhpParser\Comment\Doc;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Stmt;
+use PHPStan\Analyser\ArgumentsNormalizer;
 use PHPStan\Analyser\ConditionalTypeResolver;
 use PHPStan\Analyser\ImpurePoint;
 use PHPStan\Analyser\OutOfClassScope;
@@ -24,10 +25,14 @@ use PHPStan\Reflection\Callables\CallableParametersAcceptor;
 use PHPStan\Reflection\Callables\SimpleImpurePoint;
 use PHPStan\Reflection\ExtendedMethodReflection;
 use PHPStan\Reflection\FunctionReflection;
+use PHPStan\Reflection\ParameterReflection;
 use PHPStan\Reflection\ParametersAcceptor;
 use PHPStan\Reflection\ParametersAcceptorSelector;
+use PHPStan\Reflection\SideEffects;
 use PHPStan\Reflection\Php\PhpPropertyReflection;
 use PHPStan\Reflection\ReflectionProvider;
+use PHPStan\Reflection\ExtendedParameterReflection;
+use PHPStan\Type\DynamicSideEffectsExtensionRegistry;
 use PHPStan\Type\ClosureType;
 use PHPStan\Type\Constant\ConstantIntegerType;
 use PHPStan\Type\DynamicFunctionThrowTypeExtension;
@@ -83,6 +88,14 @@ final class FlowAnalyser
     private Stmt\Function_|Stmt\ClassMethod|Expr\Closure $function;
 
     /**
+     * The walks of the callbacks passed where they are called at once, which the call's
+     * purity and its points both need; shared by the clones that walk them, reset per body.
+     *
+     * @var \WeakMap<Expr\Closure|Expr\ArrowFunction, FlowResult>
+     */
+    private \WeakMap $callbackFlows;
+
+    /**
      * @param list<DynamicFunctionThrowTypeExtension>     $functionThrowTypeExtensions
      * @param list<DynamicMethodThrowTypeExtension>       $methodThrowTypeExtensions
      * @param list<DynamicStaticMethodThrowTypeExtension> $staticMethodThrowTypeExtensions
@@ -95,7 +108,9 @@ final class FlowAnalyser
         private readonly array $staticMethodThrowTypeExtensions,
         private readonly FileTypeMapper $fileTypeMapper,
         private readonly bool $checkWholePhpVersionRange,
+        private readonly DynamicSideEffectsExtensionRegistry $sideEffectsExtensions,
     ) {
+        $this->callbackFlows = new \WeakMap();
     }
 
     public static function fromContainer(Container $container): self
@@ -113,10 +128,19 @@ final class FlowAnalyser
             $container->getExtensionsCollection(DynamicStaticMethodThrowTypeExtension::class)->getAll(),
             $container->getByType(FileTypeMapper::class),
             true === ($featureToggles['checkWholePhpVersionRange'] ?? false),
+            $container->getByType(DynamicSideEffectsExtensionRegistry::class),
         );
     }
 
     public function analyseBody(Stmt\Function_|Stmt\ClassMethod|Expr\Closure $function, MagoScope $scope): BodyFlow
+    {
+        // A trait's body is analysed once per using class: its callbacks' points may differ.
+        $this->callbackFlows = new \WeakMap();
+
+        return $this->walkBody($function, $scope);
+    }
+
+    private function walkBody(Stmt\Function_|Stmt\ClassMethod|Expr\Closure $function, MagoScope $scope): BodyFlow
     {
         $this->scope = $scope;
         $this->function = $function;
@@ -308,7 +332,14 @@ final class FlowAnalyser
 
     private function echo(Stmt\Echo_ $stmt): FlowResult
     {
-        return $this->withImpure($this->exprs($stmt->exprs), $this->impure($stmt, 'echo', 'echo', true));
+        $results = [];
+        foreach ($stmt->exprs as $expr) {
+            $results[] = $this->expr($expr);
+            $results[] = $this->implicitToString($expr);
+        }
+        $alwaysTerminating = [] !== array_filter($results, static fn (FlowResult $result): bool => $result->alwaysTerminating);
+
+        return $this->withImpure(FlowResult::sequence($results, $alwaysTerminating), $this->impure($stmt, 'echo', 'echo', true));
     }
 
     private function unset(Stmt\Unset_ $stmt): FlowResult
@@ -709,9 +740,25 @@ final class FlowAnalyser
 
         $results = [];
         $alwaysTerminating = false;
-        foreach ($this->children($expr) as [$child, $conditional]) {
-            $result = $this->expr($child, $expr instanceof Expr\Throw_);
+        $callbacks = $expr instanceof Expr\CallLike ? $this->immediateCallbacks($expr) : [];
+        foreach ($this->children($expr) as $entry) {
+            [$child, $conditional] = $entry;
+            if (!isset($callbacks[spl_object_id($child)])) {
+                $result = $this->expr($child, $expr instanceof Expr\Throw_);
+            } elseif ($child instanceof Expr\Closure || $child instanceof Expr\ArrowFunction) {
+                $result = $this->callbackFlow($child);
+            } else {
+                $result = $this->expr($child);
+                $result = FlowResult::sequence([$result, $this->callableArgumentFlow($child)], $result->alwaysTerminating);
+            }
+            if ($entry[2] ?? false) {
+                // AssignHandler walks an assigned offset without keeping its impure points.
+                $result = new FlowResult($result->hasYield, $result->alwaysTerminating, $result->exitPoints, $result->throwPoints);
+            }
             $results[] = $result;
+            if ($expr instanceof Node\Scalar\InterpolatedString || $expr instanceof Expr\ShellExec || $expr instanceof Expr\Cast\String_ || $expr instanceof Expr\Print_) {
+                $results[] = $this->implicitToString($child);
+            }
             $alwaysTerminating = $alwaysTerminating || (!$conditional && $result->alwaysTerminating);
         }
 
@@ -720,14 +767,172 @@ final class FlowAnalyser
             $alwaysTerminating = $alwaysTerminating || (2 === \count($branches) && $branches[0]->alwaysTerminating && $branches[1]->alwaysTerminating);
         }
 
+        if ($expr instanceof Expr\BinaryOp\Concat) {
+            $results[] = $this->implicitToString($expr->left);
+            $results[] = $this->implicitToString($expr->right);
+        }
+
         [$own, $terminates] = $this->own($expr, $inThrow);
-        $results[] = $own;
+        if ($expr instanceof Expr\AssignOp\Concat) {
+            $own = FlowResult::sequence([$own, $this->implicitToString($expr->expr)], $own->alwaysTerminating);
+        }
+        // MethodCallHandler and StaticCallHandler add the call's own points before its
+        // arguments'; FuncCallHandler and NewHandler after them.
+        $beforeArgs = match (true) {
+            $expr instanceof Expr\MethodCall, $expr instanceof Expr\NullsafeMethodCall => 1,
+            $expr instanceof Expr\StaticCall => $expr->class instanceof Expr ? 1 : 0,
+            default => \count($results),
+        };
+        array_splice($results, $beforeArgs, 0, [$own]);
 
         return FlowResult::sequence($results, $alwaysTerminating || $terminates);
     }
 
     /**
-     * @return list<array{Expr, bool}> each sub-expression, and whether it may not be evaluated
+     * The closures and arrow functions passed where the callee calls them before it returns
+     * (ArgumentsHandler::callCallbackImmediately()): their bodies' points are the call's.
+     *
+     * @return array<int, true> by object id
+     */
+    private function immediateCallbacks(Expr\CallLike $call): array
+    {
+        if ($call->isFirstClassCallable()) {
+            return [];
+        }
+        $args = $call->getArgs();
+        if ([] === $args) {
+            return [];
+        }
+
+        $callee = match (true) {
+            $call instanceof Expr\New_ => $call->class instanceof Node\Name && $this->reflectionProvider->hasClass($this->scope->resolveName($call->class))
+                && ($class = $this->reflectionProvider->getClass($this->scope->resolveName($call->class)))->hasConstructor() ? $class->getConstructor() : null,
+            $call instanceof Expr\FuncCall && $call->name instanceof Expr => null,
+            $call instanceof Expr\MethodCall, $call instanceof Expr\NullsafeMethodCall, $call instanceof Expr\StaticCall, $call instanceof Expr\FuncCall => $this->callee($call),
+            default => null,
+        };
+        $parameters = null === $callee ? [] : ParametersAcceptorSelector::selectFromArgs($this->scope, $args, $callee->getVariants(), $callee->getNamedArgumentsVariants())->getParameters();
+
+        $callbacks = [];
+        foreach ($args as $i => $arg) {
+            $parameter = null;
+            foreach ($parameters as $j => $candidate) {
+                if (null !== $arg->name ? $candidate->getName() === $arg->name->toString() : $j === $i) {
+                    $parameter = $candidate;
+                    break;
+                }
+            }
+            if (null === $parameter && null === $arg->name && [] !== $parameters && $parameters[\count($parameters) - 1]->isVariadic()) {
+                $parameter = $parameters[\count($parameters) - 1];
+            }
+            if (null === $parameter) {
+                continue;
+            }
+
+            $callableType = $callee instanceof FunctionReflection ? TypeUtils::findCallableType($parameter->getType()) : null;
+            $immediately = $parameter instanceof ExtendedParameterReflection && !$parameter->isImmediatelyInvokedCallable()->maybe()
+                ? $parameter->isImmediatelyInvokedCallable()->yes()
+                : null !== $callableType;
+            if ($immediately) {
+                $callbacks[spl_object_id($arg->value)] = true;
+            }
+        }
+
+        return $callbacks;
+    }
+
+    /**
+     * ArgumentsHandler: another callable passed to be called before the call returns brings
+     * the points of its only signature.
+     */
+    private function callableArgumentFlow(Expr $argument): FlowResult
+    {
+        $type = $this->scope->getType($argument);
+        if (!$type->isCallable()->yes()) {
+            return FlowResult::none();
+        }
+        $acceptors = $type->getCallableParametersAcceptors($this->scope);
+        if (1 !== \count($acceptors)) {
+            return FlowResult::none();
+        }
+
+        $throwPoints = [];
+        foreach ($acceptors[0]->getThrowPoints() as $point) {
+            if ($point->isExplicit()) {
+                $throwPoints[] = ThrowPoint::createExplicit($this->scope, $point->getType(), $argument, $point->canContainAnyThrowable());
+            } elseif ($this->implicitThrows) {
+                $throwPoints[] = ThrowPoint::createImplicit($this->scope, $argument);
+            }
+        }
+        $impurePoints = array_values(array_map(
+            fn (SimpleImpurePoint $point): ImpurePoint => new ImpurePoint($this->scope, $argument, $point->getIdentifier(), $point->getDescription(), $point->isCertain()),
+            $acceptors[0]->getImpurePoints(),
+        ));
+
+        return new FlowResult(false, false, [], $throwPoints, $impurePoints);
+    }
+
+    /**
+     * The arguments as SimpleImpurePoint reads them: a closure or arrow function typed with the
+     * impure points of its body, as PHPStan's ClosureProcessor types it. Mago's closure type
+     * only tells a closure declared pure.
+     *
+     * @param array<Node\Arg> $args
+     *
+     * @return array<Node\Arg>
+     */
+    private function argsWithCallbackPurity(array $args, ParametersAcceptor $variant): array
+    {
+        $conditional = array_filter(
+            $variant->getParameters(),
+            static fn (ParameterReflection $parameter): bool => $parameter instanceof ExtendedParameterReflection && !$parameter->isPureUnlessCallableIsImpureParameter()->no(),
+        );
+        if ([] === $conditional) {
+            return $args;
+        }
+        foreach ($args as $i => $arg) {
+            if (!$arg->value instanceof Expr\Closure && !$arg->value instanceof Expr\ArrowFunction) {
+                continue;
+            }
+            $type = $this->scope->getType($arg->value);
+            if (!$type instanceof ClosureType) {
+                continue;
+            }
+            $impurePoints = array_map(
+                static fn (ImpurePoint $point): SimpleImpurePoint => new SimpleImpurePoint($point->getIdentifier(), $point->getDescription(), $point->isCertain()),
+                $this->callbackFlow($arg->value)->impurePoints,
+            );
+            $typed = new ClosureType($type->getParameters(), $type->getReturnType(), $type->isVariadic(), impurePoints: $impurePoints);
+            $args[$i] = new Node\Arg(new TypeExpr($typed), $arg->byRef, $arg->unpack, $arg->getAttributes(), $arg->name);
+        }
+
+        return $args;
+    }
+
+    /**
+     * A callback's body walked where it is passed; ArgumentsHandler moves its throw points
+     * to the argument.
+     */
+    private function callbackFlow(Expr\Closure|Expr\ArrowFunction $callback): FlowResult
+    {
+        if (isset($this->callbackFlows[$callback])) {
+            return $this->callbackFlows[$callback];
+        }
+        $analyser = clone $this;
+        $body = $callback instanceof Expr\Closure ? $analyser->walkBody($callback, $this->scope)->result : $analyser->expr($callback->expr);
+        $throwPoints = array_map(
+            fn (ThrowPoint $point): ThrowPoint => $point->isExplicit()
+                ? ThrowPoint::createExplicit($this->scope, $point->getType(), $callback, $point->canContainAnyThrowable())
+                : ThrowPoint::createImplicit($this->scope, $callback),
+            $body->throwPoints,
+        );
+
+        return $this->callbackFlows[$callback] = new FlowResult(false, false, [], $throwPoints, $body->impurePoints);
+    }
+
+    /**
+     * @return list<array{0: Expr, 1: bool, 2?: true}> each sub-expression, whether it may not be
+     *                                                   evaluated, and whether its impure points are dropped
      */
     private function children(Expr $expr): array
     {
@@ -754,7 +959,7 @@ final class FlowAnalyser
     /**
      * The sub-expressions of an assignment target that are evaluated: not the target itself.
      *
-     * @return list<array{Expr, bool}>
+     * @return list<array{0: Expr, 1: bool, 2?: true}>
      */
     private function assignTarget(Expr $var): array
     {
@@ -765,7 +970,7 @@ final class FlowAnalyser
             // $this->items[] = … reads the property (AssignHandler::prepareTarget()).
             $var instanceof Expr\ArrayDimFetch => [
                 ...($var->var instanceof Expr\Variable || $var->var instanceof Expr\PropertyFetch || $var->var instanceof Expr\NullsafePropertyFetch ? [[$var->var, false]] : $this->assignTarget($var->var)),
-                ...(null === $var->dim ? [] : [[$var->dim, false]]),
+                ...(null === $var->dim ? [] : [[$var->dim, false, true]]),
             ],
             $var instanceof Expr\Variable => $var->name instanceof Expr ? [[$var->name, false]] : [],
             $var instanceof Expr\List_ => array_merge(...array_map(
@@ -1149,6 +1354,47 @@ final class FlowAnalyser
     }
 
     /**
+     * ArgumentsHandler: an argument passed by reference is written back, through
+     * AssignHandler::processVirtualAssign(); a property passed so is a property assignment.
+     */
+    private function byReferenceWrites(Expr\CallLike $call, ParametersAcceptor $variant): void
+    {
+        $parameters = $variant->getParameters();
+        foreach ($call->getArgs() as $i => $arg) {
+            if ($arg->unpack) {
+                continue;
+            }
+            $name = $arg->name?->toString();
+            $parameter = null !== $name
+                ? (array_values(array_filter($parameters, static fn (ParameterReflection $p): bool => $p->getName() === $name))[0] ?? null)
+                : ($parameters[$i] ?? ([] !== $parameters && $variant->isVariadic() ? $parameters[\count($parameters) - 1] : null));
+            if (null === $parameter || !$parameter->passedByReference()->createsNewVariable()
+                || ($arg->value instanceof Expr\Variable && 'this' === $arg->value->name)) {
+                continue;
+            }
+            $written = $parameter instanceof ExtendedParameterReflection && null !== $parameter->getOutType() ? $parameter->getOutType() : $parameter->getType();
+            $this->propertyWrite($arg->value, new TypeExpr($written), false);
+        }
+    }
+
+    /**
+     * FuncCallScopeEffectsHelper: the array functions that change their first argument assign it.
+     */
+    private function arrayFunctionWrite(Expr\FuncCall $call, FunctionReflection $function): void
+    {
+        $minimumArgs = match (strtolower($function->getName())) {
+            'array_pop', 'array_shift', 'shuffle', 'sort', 'rsort', 'usort',
+            'natcasesort', 'natsort', 'arsort', 'asort', 'ksort', 'krsort', 'uasort', 'uksort' => 1,
+            'array_push', 'array_unshift', 'array_splice' => 2,
+            default => null,
+        };
+        $args = $call->getArgs();
+        if (null !== $minimumArgs && \count($args) >= $minimumArgs) {
+            $this->propertyWrite($args[0]->value, new TypeExpr($this->scope->getType($args[0]->value)), false);
+        }
+    }
+
+    /**
      * AssignHandler: writing a property, or an array element of one, is a PropertyAssignNode,
      * unless a constructor initialises its own object.
      */
@@ -1207,7 +1453,11 @@ final class FlowAnalyser
         }
 
         $variant = ParametersAcceptorSelector::selectFromArgs($this->scope, $call->getArgs(), $callee->getVariants(), $callee->getNamedArgumentsVariants());
-        $point = SimpleImpurePoint::createFromVariant($callee, $variant, $this->scope, $call->getArgs());
+        $this->byReferenceWrites($call, $variant);
+        if ($call instanceof Expr\FuncCall && $callee instanceof FunctionReflection) {
+            $this->arrayFunctionWrite($call, $callee);
+        }
+        $point = SimpleImpurePoint::createFromVariant($callee, $variant, $this->scope, $this->argsWithCallbackPurity($call->getArgs(), $variant), $this->callSideEffects($callee, $variant, $call));
         $impure = null === $point ? [] : [new ImpurePoint($this->scope, $call, $point->getIdentifier(), $point->getDescription(), $point->isCertain(), $point->getSideEffects())];
         // The throw point follows the method; only termination depends on the call being made.
         $returnsNever = self::returnsExplicitNever($variant);
@@ -1395,6 +1645,29 @@ final class FlowAnalyser
     }
 
     /**
+     * The side effects an extension describes the call with (FuncCallHandler, MethodCallHandler,
+     * StaticCallHandler), its arguments in parameter order; null when none does.
+     */
+    private function callSideEffects(ExtendedMethodReflection|FunctionReflection $callee, ParametersAcceptor $variant, Expr\MethodCall|Expr\NullsafeMethodCall|Expr\StaticCall|Expr\FuncCall $call): ?SideEffects
+    {
+        if ($callee instanceof FunctionReflection) {
+            $normalized = $call instanceof Expr\FuncCall ? ArgumentsNormalizer::reorderFuncArguments($variant, $call) ?? $call : null;
+
+            return null === $normalized ? null : $this->sideEffectsExtensions->getFunctionCallSideEffects($callee, $normalized, $this->scope);
+        }
+        if ($call instanceof Expr\StaticCall) {
+            return $this->sideEffectsExtensions->getStaticCallSideEffects($callee, ArgumentsNormalizer::reorderStaticCallArguments($variant, $call) ?? $call, $this->scope);
+        }
+        if ($call instanceof Expr\NullsafeMethodCall) {
+            $call = new Expr\MethodCall($call->var, $call->name, $call->args, $call->getAttributes());
+        }
+
+        return $call instanceof Expr\MethodCall
+            ? $this->sideEffectsExtensions->getMethodCallSideEffects($callee, ArgumentsNormalizer::reorderMethodArguments($variant, $call) ?? $call, $this->scope)
+            : null;
+    }
+
+    /**
      * The throw type a dynamic throw type extension gives, null for "does not throw", false
      * when no extension supports the callee.
      */
@@ -1465,8 +1738,12 @@ final class FlowAnalyser
         }
 
         $throw = [];
-        $throwType = $constructor->getThrowType();
-        if (null !== $throwType) {
+        $throwType = $this->constructorThrowType($constructor, $variant, $new, $class->getName());
+        if (false !== $throwType) {
+            if (null !== $throwType && !$throwType->isVoid()->yes()) {
+                $throw[] = ThrowPoint::createExplicit($this->scope, $throwType, $new, false);
+            }
+        } elseif (null !== ($throwType = $constructor->getThrowType())) {
             $throwType = ConditionalTypeResolver::resolveForCall($throwType, $variant, $new->getArgs(), $this->scope);
             if (!$throwType->isVoid()->yes()) {
                 $throw[] = ThrowPoint::createExplicit($this->scope, $throwType, $new, true);
@@ -1476,6 +1753,25 @@ final class FlowAnalyser
         }
 
         return [$impure, $throw, self::returnsExplicitNever($variant)];
+    }
+
+    /**
+     * NewHandler::getConstructorThrowPoint(): a constructor's dynamic throw type extension sees
+     * the instantiation as a static call to __construct, its arguments in parameter order.
+     */
+    private function constructorThrowType(ExtendedMethodReflection $constructor, ParametersAcceptor $variant, Expr\New_ $new, string $className): Type|false|null
+    {
+        $call = ArgumentsNormalizer::reorderStaticCallArguments($variant, new Expr\StaticCall(new Node\Name\FullyQualified($className), $constructor->getName(), $new->getArgs()));
+        if (null === $call) {
+            return false;
+        }
+        foreach ($this->staticMethodThrowTypeExtensions as $extension) {
+            if ($extension->isStaticMethodSupported($constructor)) {
+                return $extension->getThrowTypeFromStaticMethodCall($constructor, $call, $this->scope);
+            }
+        }
+
+        return false;
     }
 
     private function callee(Expr\MethodCall|Expr\NullsafeMethodCall|Expr\StaticCall|Expr\FuncCall $call): ExtendedMethodReflection|FunctionReflection|null
@@ -1494,11 +1790,56 @@ final class FlowAnalyser
             $call instanceof Expr\StaticCall => $call->class instanceof Node\Name
                 ? new ObjectType($this->scope->resolveName($call->class))
                 : $this->scope->getType($call->class)->getObjectTypeOrClassStringObjectType(),
-            default => TypeCombinator::removeNull($this->scope->getType($call->var)),
+            default => $this->scope->getType($call->var),
         };
-        $name = $call->name->toString();
 
-        return $type->hasMethod($name)->yes() ? $type->getMethod($name, new OutOfClassScope()) : null;
+        return self::methodOn($type, $call->name->toString());
+    }
+
+    /**
+     * MutatingScope::getMethodReflection(): on a union, the members that have the method.
+     */
+    private static function methodOn(Type $type, string $name): ?ExtendedMethodReflection
+    {
+        if ($type instanceof UnionType) {
+            $type = $type->filterTypes(static fn (Type $member): bool => $member->hasMethod($name)->yes());
+            if ($type instanceof NeverType) {
+                return null;
+            }
+        } elseif (!$type->hasMethod($name)->yes()) {
+            return null;
+        }
+
+        return $type->getMethod($name, new OutOfClassScope());
+    }
+
+    /**
+     * ImplicitToStringCallHelper: a value converted to string may call its __toString().
+     */
+    private function implicitToString(Expr $operand): FlowResult
+    {
+        $type = $this->scope->getType($operand);
+        $method = $type->isObject()->no() ? null : self::methodOn($type, '__toString');
+        if (null === $method) {
+            return FlowResult::none();
+        }
+
+        $impure = $method->hasSideEffects()->no() ? [] : [new ImpurePoint(
+            $this->scope,
+            $operand,
+            'methodCall',
+            sprintf('call to method %s::%s()', $method->getDeclaringClass()->getDisplayName(), $method->getName()),
+            $method->isPure()->no(),
+        )];
+        $throw = [];
+        $throwsOnStringCast = $this->scope->getPhpVersion()->throwsOnStringCast();
+        if ($this->checkWholePhpVersionRange ? !$throwsOnStringCast->no() : $throwsOnStringCast->yes()) {
+            $variant = $method->getOnlyVariant();
+            $throwPoint = $this->callThrowPoint($method, $variant, new Expr\MethodCall($operand, '__toString', [], $operand->getAttributes()), false, self::returnsExplicitNever($variant));
+            $throw = null === $throwPoint ? [] : [$throwPoint];
+        }
+
+        return new FlowResult(false, false, [], $throw, $impure);
     }
 
     /**

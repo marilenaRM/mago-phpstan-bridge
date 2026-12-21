@@ -18,6 +18,7 @@ use Mago\Sdk\Analyzer\Type\FloatTypeKind;
 use Mago\Sdk\Analyzer\Type\FunctionLikeKind;
 use Mago\Sdk\Analyzer\Type\IntegerType as MagoIntegerType;
 use Mago\Sdk\Analyzer\Type\IntegerTypeKind;
+use Mago\Sdk\Analyzer\Type\IterableType as MagoIterableType;
 use Mago\Sdk\Analyzer\Type\KeyedArrayType;
 use Mago\Sdk\Analyzer\Type\ListType;
 use Mago\Sdk\Analyzer\Type\MixedType as MagoMixedType;
@@ -54,6 +55,7 @@ use PHPStan\Type\Enum\EnumCaseObjectType;
 use PHPStan\Type\ErrorType;
 use PHPStan\Type\FloatType;
 use PHPStan\Type\IntegerRangeType;
+use PHPStan\Type\IterableType;
 use PHPStan\Type\IntegerType;
 use PHPStan\Type\MixedType;
 use PHPStan\Type\NeverType;
@@ -113,9 +115,19 @@ final class TypeMapper
             $atomic instanceof AnyObjectType => new ObjectWithoutClassType(),
             $atomic instanceof ListType => $this->mapList($atomic),
             $atomic instanceof KeyedArrayType => $this->mapKeyedArray($atomic),
+            $atomic instanceof MagoIterableType => $this->mapIterable($atomic),
             $atomic instanceof MagoCallableType && null !== $atomic->signature => $this->mapCallable($atomic),
             default => $this->unknown($atomic),
         };
+    }
+
+    private function mapIterable(MagoIterableType $iterable): Type
+    {
+        $type = new IterableType($this->toPhpstan($iterable->keyType), $this->toPhpstan($iterable->valueType));
+
+        return null === $iterable->intersections || [] === $iterable->intersections
+            ? $type
+            : TypeCombinator::intersect($type, ...array_map($this->mapAtomic(...), $iterable->intersections));
     }
 
     private function mapNamedObject(NamedObjectType $object): Type
