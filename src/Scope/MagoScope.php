@@ -16,13 +16,20 @@ use PhpParser\Node\Stmt\ClassMethod;
 use PhpParser\Node\Stmt\Function_;
 use PHPStan\Node\Expr\TypeExpr;
 use PHPStan\Php\PhpVersions;
+use PHPStan\Reflection\ClassConstantReflection;
+use PHPStan\Reflection\ClassMemberReflection;
 use PHPStan\Reflection\ClassReflection;
+use PHPStan\Reflection\ExtendedPropertyReflection;
+use PHPStan\Reflection\MethodReflection;
 use PHPStan\Reflection\Php\PhpFunctionFromParserNodeReflection;
+use PHPStan\Reflection\PropertyReflection;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Type\Constant\ConstantIntegerType;
 use PHPStan\Type\Constant\ConstantBooleanType;
 use PHPStan\Type\MixedType;
 use PHPStan\Type\NeverType;
+use PHPStan\Type\ObjectType;
+use PHPStan\Type\StringType;
 use PHPStan\Type\ThisType;
 use PHPStan\Type\Type;
 use PHPStan\Type\TypeCombinator;
@@ -242,13 +249,79 @@ final class MagoScope extends UnsupportedScope
             // As PHPStan types it; Mago types `$this` in a trait as the trait itself, and does
             // not always type it as the holder of a property fetch.
             $type = new ThisType($classReflection);
+        } elseif (null === $type && $node instanceof Expr\New_ && $node->class instanceof Name && !\in_array($node->class->toLowerString(), ['static', 'parent'], true)) {
+            // Mago records no type for an instantiation in a `match` arm that throws it.
+            $type = new ObjectType($this->resolveName($node->class));
         } elseif (null === $type) {
-            $type = new MixedType();
+            $type = $this->typeOfMiss($node);
         } else {
             $type = $this->mapper->toPhpstan($type);
         }
 
         return isset($this->nonNull[spl_object_id($node)]) ? TypeCombinator::removeNull($type) : $type;
+    }
+
+    /**
+     * The type of an expression Mago recorded none for, where it follows from the expression
+     * alone: a string operation, or a declared property.
+     */
+    private function typeOfMiss(Expr $node): Type
+    {
+        if ($node instanceof Expr\BinaryOp\Concat || $node instanceof Expr\Cast\String_ || $node instanceof Node\Scalar\InterpolatedString) {
+            return new StringType();
+        }
+        if ($node instanceof Expr\PropertyFetch && $node->name instanceof Node\Identifier) {
+            $holder = $this->getType($node->var);
+            $name = $node->name->toString();
+            if ($holder->hasInstanceProperty($name)->yes()) {
+                return $holder->getInstanceProperty($name, $this)->getReadableType();
+            }
+        }
+
+        return new MixedType();
+    }
+
+    public function canCallMethod(MethodReflection $methodReflection): bool
+    {
+        return $this->canAccessClassMember($methodReflection) || $this->canAccessClassMember($methodReflection->getPrototype());
+    }
+
+    public function canAccessConstant(ClassConstantReflection $constantReflection): bool
+    {
+        return $this->canAccessClassMember($constantReflection);
+    }
+
+    public function canAccessProperty(PropertyReflection $propertyReflection): bool
+    {
+        return $this->canAccessClassMember($propertyReflection);
+    }
+
+    public function canReadProperty(ExtendedPropertyReflection $propertyReflection): bool
+    {
+        return $this->canAccessClassMember($propertyReflection);
+    }
+
+    /**
+     * MutatingScope::canAccessClassMember(), from the class the code is in; a closure bound to
+     * another class with Closure::bind() is not known here.
+     */
+    private function canAccessClassMember(ClassMemberReflection $member): bool
+    {
+        if ($member->isPublic()) {
+            return true;
+        }
+        $class = $this->getClassReflection();
+        if (null === $class) {
+            return false;
+        }
+        $declaringClass = $member->getDeclaringClass();
+        if ($member->isPrivate()) {
+            return $class->getName() === $declaringClass->getName();
+        }
+
+        return $class->getName() === $declaringClass->getName()
+            || $class->isSubclassOfClass($declaringClass->removeFinalKeywordOverride())
+            || $declaringClass->isSubclassOfClass($class);
     }
 
     /**

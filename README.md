@@ -116,8 +116,17 @@ The others are PHPStan handlers the analyser does not redo:
   separate native type), `getScopeType`, `getClassReflection`, `getTraitReflection`, `isInClass`, `isInTrait`,
   `getNamespace`, `resolveName`, `getFile`, `getFileDescription`, `getFunction`,
   `getFunctionType`, `getPhpVersion`, `getIterableKeyType`, `getIterableValueType`, `isInAnonymousFunction`,
-  `getAnonymousFunctionReturnType` (native return type only). Dependency tracking (`track*Dependency()`) is a no-op: it feeds
+  `getAnonymousFunctionReturnType` (native return type only), `canCallMethod`, `canAccessConstant`,
+  `canAccessProperty`, `canReadProperty` (from the class the code is in: a closure bound to another
+  class with `Closure::bind()` is not known). Dependency tracking (`track*Dependency()`) is a no-op: it feeds
   PHPStan's result cache.
+- Types come from Mago. Where Mago infers another type than PHPStan, a rule sees Mago's, and its
+  findings can differ. Measured on Kimai with the example rules, the remaining differences come from:
+  Symfony Config builder chains, which
+  PHPStan types as `NodeParentInterface|null` and Mago precisely; a variable PHPStan keeps as an error
+  type after `(string)` of a union with an array; `match` arms one of them thinks unreachable.
+- Native types: Mago keeps none, so what PHPStan derives from them (the `TypeError` of `get_class()`
+  on a value not known natively as an object) is not produced.
 - `getFunction()` inside a property hook: the bridge has no reflection to build it from.
 - The `use` adaptations of a trait reached through another trait are not applied, only those
   of the analysed class's own `use`.
