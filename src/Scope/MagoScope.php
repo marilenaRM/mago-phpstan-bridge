@@ -21,13 +21,20 @@ use PHPStan\Reflection\ClassMemberReflection;
 use PHPStan\Reflection\ClassReflection;
 use PHPStan\Reflection\ExtendedPropertyReflection;
 use PHPStan\Reflection\MethodReflection;
+use PHPStan\Reflection\ParametersAcceptorSelector;
 use PHPStan\Reflection\Php\PhpFunctionFromParserNodeReflection;
 use PHPStan\Reflection\PropertyReflection;
 use PHPStan\Reflection\ReflectionProvider;
+use PHPStan\Type\ArrayType;
+use PHPStan\Type\Constant\ConstantFloatType;
 use PHPStan\Type\Constant\ConstantIntegerType;
+use PHPStan\Type\Constant\ConstantStringType;
 use PHPStan\Type\Constant\ConstantBooleanType;
+use PHPStan\Type\ErrorType;
+use PHPStan\Type\IntegerType;
 use PHPStan\Type\MixedType;
 use PHPStan\Type\NeverType;
+use PHPStan\Type\NullType;
 use PHPStan\Type\ObjectType;
 use PHPStan\Type\StringType;
 use PHPStan\Type\ThisType;
@@ -51,6 +58,9 @@ final class MagoScope extends UnsupportedScope
 
     private ?Node $versionNode = null;
 
+    /** @var \WeakMap<Expr, Type|false> what phpstanCallType() found, false for none */
+    private \WeakMap $callTypes;
+
     /** @var non-empty-string|null */
     private readonly ?string $className;
 
@@ -67,6 +77,7 @@ final class MagoScope extends UnsupportedScope
         private readonly Type $phpVersionId,
         private readonly Closure|ArrowFunction|null $anonymousFunction = null,
     ) {
+        $this->callTypes = new \WeakMap();
         $this->namespace = '' === $namespace ? null : $namespace;
         $this->className = '' === $className ? null : $className;
     }
@@ -78,6 +89,7 @@ final class MagoScope extends UnsupportedScope
     {
         $scope = clone $this;
         $scope->nonNull[spl_object_id($expr)] = true;
+        $scope->callTypes = new \WeakMap();
 
         return $scope;
     }
@@ -255,20 +267,84 @@ final class MagoScope extends UnsupportedScope
         } elseif (null === $type) {
             $type = $this->typeOfMiss($node);
         } else {
-            $type = $this->mapper->toPhpstan($type);
+            $type = $this->phpstanCallType($node) ?? $this->mapper->toPhpstan($type);
         }
 
         return isset($this->nonNull[spl_object_id($node)]) ? TypeCombinator::removeNull($type) : $type;
     }
 
     /**
+     * MethodCallHandler, where PHPStan's types disagree with Mago's on a method call. A call none
+     * of whose receiver's members has the method is an error type
+     * (MutatingScope::filterTypeWithMethod()), and a call on that, or on what follows from it,
+     * is mixed: Mago resolves the call on the members of the union it keeps that have the
+     * method, where PHPStan's union merged them into a supertype without it (Symfony Config's
+     * `NodeDefinition::end()`, `NodeParentInterface|null`). A call PHPStan resolves to an
+     * implicit never (a non-generic class given type arguments in `@return`) is never, null past
+     * a `?->` on a nullable receiver; a call on that never is an error type again. Null
+     * when Mago's type stands; a receiver Mago's type maps to mixed keeps it too, the mapping
+     * may have lost what Mago knew.
+     */
+    private function phpstanCallType(Expr $node): ?Type
+    {
+        if (!($node instanceof Expr\MethodCall || $node instanceof Expr\NullsafeMethodCall) || !$node->name instanceof Node\Identifier) {
+            return null;
+        }
+        if (isset($this->callTypes[$node])) {
+            return $this->callTypes[$node] ?: null;
+        }
+
+        $type = null;
+        $derived = $this->phpstanCallType($node->var);
+        if (null !== $derived) {
+            $type = $derived instanceof NeverType ? new ErrorType() : new MixedType();
+        } else {
+            $receiver = $this->getType($node->var);
+            $shortCircuits = $node instanceof Expr\NullsafeMethodCall && TypeCombinator::containsNull($receiver);
+            if ($node instanceof Expr\NullsafeMethodCall) {
+                $receiver = TypeCombinator::removeNull($receiver);
+            }
+            $name = $node->name->toString();
+            if ($receiver instanceof UnionType) {
+                $receiver = $receiver->filterTypes(static fn (Type $member): bool => $member->hasMethod($name)->yes());
+            }
+            if ($receiver instanceof MixedType) {
+                $type = null;
+            } elseif ($receiver instanceof NeverType || !$receiver->hasMethod($name)->yes()) {
+                $type = new ErrorType();
+            } elseif (!$node->isFirstClassCallable()) {
+                $method = $receiver->getMethod($name, $this);
+                $returnType = ParametersAcceptorSelector::selectFromArgs($this, $node->getArgs(), $method->getVariants(), $method->getNamedArgumentsVariants())->getReturnType();
+                $type = $returnType instanceof NeverType && !$returnType->isExplicit() ? ($shortCircuits ? new NullType() : $returnType) : null;
+            }
+        }
+        $this->callTypes[$node] = $type ?? false;
+
+        return $type;
+    }
+
+    /**
      * The type of an expression Mago recorded none for, where it follows from the expression
-     * alone: a string operation, or a declared property.
+     * alone: a literal, a string operation, a parameter, a declared property or a method's
+     * return type. Mago records no type in code it deems unreachable, such as a `match` arm
+     * PHPStan still walks.
      */
     private function typeOfMiss(Expr $node): Type
     {
+        if ($node instanceof Node\Scalar\String_) {
+            return new ConstantStringType($node->value);
+        }
+        if ($node instanceof Node\Scalar\Int_) {
+            return new ConstantIntegerType($node->value);
+        }
+        if ($node instanceof Node\Scalar\Float_) {
+            return new ConstantFloatType($node->value);
+        }
         if ($node instanceof Expr\BinaryOp\Concat || $node instanceof Expr\Cast\String_ || $node instanceof Node\Scalar\InterpolatedString) {
             return new StringType();
+        }
+        if ($node instanceof Variable && \is_string($node->name)) {
+            return $this->parameterType($node->name) ?? new MixedType();
         }
         if ($node instanceof Expr\PropertyFetch && $node->name instanceof Node\Identifier) {
             $holder = $this->getType($node->var);
@@ -277,8 +353,48 @@ final class MagoScope extends UnsupportedScope
                 return $holder->getInstanceProperty($name, $this)->getReadableType();
             }
         }
+        if ($node instanceof Expr\MethodCall && $node->name instanceof Node\Identifier && !$node->isFirstClassCallable()) {
+            $holder = $this->getType($node->var);
+            $name = $node->name->toString();
+            if ($holder->hasMethod($name)->yes()) {
+                $method = $holder->getMethod($name, $this);
+
+                return ParametersAcceptorSelector::selectFromArgs($this, $node->getArgs(), $method->getVariants(), $method->getNamedArgumentsVariants())->getReturnType();
+            }
+        }
 
         return new MixedType();
+    }
+
+    /**
+     * The declared type of the enclosing function's parameter of that name: the closure's own
+     * (native), else, captured by an arrow function or a closure's `use`, the function's or
+     * method's (phpDoc included).
+     */
+    private function parameterType(string $name): ?Type
+    {
+        if (null !== $this->anonymousFunction) {
+            foreach ($this->anonymousFunction->params as $param) {
+                if ($param->var instanceof Variable && $param->var->name === $name) {
+                    return $this->getFunctionType($param->type, false, $param->variadic);
+                }
+            }
+            $captured = $this->anonymousFunction instanceof ArrowFunction
+                || [] !== array_filter($this->anonymousFunction->uses, static fn (Node\ClosureUse $use): bool => !$use->byRef && $use->var->name === $name);
+            if (!$captured) {
+                return null;
+            }
+        }
+        if (!$this->function instanceof Function_ && !$this->function instanceof ClassMethod) {
+            return null;
+        }
+        foreach ($this->getFunction()?->getParameters() ?? [] as $parameter) {
+            if ($parameter->getName() === $name) {
+                return $parameter->isVariadic() ? new ArrayType(new IntegerType(), $parameter->getType()) : $parameter->getType();
+            }
+        }
+
+        return null;
     }
 
     public function canCallMethod(MethodReflection $methodReflection): bool

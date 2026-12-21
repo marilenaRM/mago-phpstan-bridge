@@ -237,3 +237,78 @@ final class ImpureStep
         return $v + ++$this->count;
     }
 }
+
+// Mago's default plugins type format('N') as '1'…'7': it deems the default arm unreachable and
+// records no type in it, where PHPStan walks it. The bridge types its literal, parameter, call
+// and instantiation from the expressions alone.
+final class WeekDays
+{
+    public function getHours(\DateTimeInterface $dateTime): int
+    {
+        return match ($dateTime->format('N')) {
+            '1' => 8,
+            '2' => 8,
+            '3' => 8,
+            '4' => 8,
+            '5' => 8,
+            '6' => 0,
+            '7' => 0,
+            default => throw new \Exception('Unknown day: ' . $dateTime->format('Y-m-d')),
+        };
+    }
+}
+
+// PHPStan types end() as Config\NodeParent|null, which has no node(): the rest of the chain is
+// mixed. Mago keeps Children in the union and resolves node() and check() on it.
+final class ConfigTree
+{
+    public function build(\Config\Children $children): void
+    {
+        $children
+            ->node('a')
+                ->check('a is invalid')
+            ->end()
+            ->node('b')
+                ->check('b is invalid')
+            ->end();
+    }
+}
+
+interface FormKind
+{
+}
+
+final class TextKind implements FormKind
+{
+}
+
+/**
+ * Not generic itself, but its ancestors are: PHPStan resolves `FormTree<TData>` to never.
+ *
+ * @extends \ArrayAccess<string, FormTree>
+ * @extends \Traversable<string, FormTree>
+ */
+interface FormTree extends \ArrayAccess, \Traversable
+{
+    /** @throws \LogicException */
+    public function add(string $name): static;
+}
+
+// Mago keeps FormTree as make()'s type and resolves add() and its @throws on it; PHPStan's
+// never leaves the chain without them.
+abstract class FormController
+{
+    /**
+     * @template TKind of FormKind<TData>
+     * @template TData of array|object
+     * @param class-string<TKind> $kind
+     * @param TData $data
+     * @return FormTree<TData>
+     */
+    abstract protected function make(string $kind, mixed $data): FormTree;
+
+    public function build(): void
+    {
+        $this->make(TextKind::class, ['a' => null])->add('a')->add('b');
+    }
+}

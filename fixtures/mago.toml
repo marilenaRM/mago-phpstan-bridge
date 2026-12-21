@@ -5,7 +5,6 @@ paths = ["src"]
 includes = ["stubs"]
 
 [analyzer]
-disable-default-plugins = true
 plugins = ["phpstan-bridge"]
 
 [extension-hosts.phpstan]
