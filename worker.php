@@ -7,6 +7,8 @@ declare(strict_types=1);
  * rules and class reflection, not its analyser) and serves the rules to Mago.
  *
  * MAGO_PHPSTAN_CONFIG: path to the PHPStan config listing the rules to run.
+ * --list: print the analysed paths, the level, the rules the bridge runs and those it leaves out,
+ * as JSON, instead of serving Mago.
  *
  * The worker runs in the analysed project's root, as PHPStan's CLI does: Mago sends file
  * paths relative to its workspace, and starts workers in the configuration file's directory
@@ -16,6 +18,7 @@ declare(strict_types=1);
 use Composer\Autoload\ClassLoader;
 use Mago\Sdk\Extension;
 use Mago\Sdk\Worker;
+use MagoPhpstanBridge\BridgedRules;
 use MagoPhpstanBridge\Flow\FlowAnalyser;
 use MagoPhpstanBridge\Node\ReturnStatementsNodeFactory;
 use MagoPhpstanBridge\PhpstanRulesPlugin;
@@ -27,23 +30,28 @@ use PHPStan\Analyser\ConstantResolver;
 use PHPStan\Command\BootstrapFilesRunner;
 use PHPStan\DependencyInjection\ContainerFactory;
 use PHPStan\File\FileFinder;
-use PHPStan\Node\ClosureReturnStatementsNode;
-use PHPStan\Node\ExecutionEndNode;
-use PHPStan\Node\FileNode;
-use PHPStan\Node\FunctionReturnStatementsNode;
-use PHPStan\Node\MethodReturnStatementsNode;
-use PHPStan\Node\ReturnStatementsNode;
 use PHPStan\Parser\Parser;
 use PHPStan\Php\ConfiguredPhpVersionRangeHelper;
 use PHPStan\Php\PhpVersion;
 use PHPStan\Php\PhpVersionFactory;
 use PHPStan\Reflection\InitializerExprTypeResolver;
 use PHPStan\Reflection\ReflectionProvider;
-use PHPStan\Rules\Rule;
 use PHPStan\Type\Constant\ConstantIntegerType;
 use PHPStan\Type\IntegerRangeType;
 
-$bridgeLoader = require __DIR__.'/vendor/autoload.php';
+// The bridge's own vendor directory, or the project's when the bridge is installed as a dependency.
+$bridgeAutoload = null;
+foreach ([__DIR__.'/vendor/autoload.php', __DIR__.'/../../autoload.php'] as $candidate) {
+    if (is_file($candidate)) {
+        $bridgeAutoload = (string) realpath($candidate);
+
+        break;
+    }
+}
+if (null === $bridgeAutoload) {
+    throw new RuntimeException('Run composer install in the bridge, or install the bridge with Composer.');
+}
+$bridgeLoader = require $bridgeAutoload;
 \assert($bridgeLoader instanceof ClassLoader);
 
 $config = getenv('MAGO_PHPSTAN_CONFIG');
@@ -61,7 +69,7 @@ $composer = is_file($composerJson) ? json_decode((string) file_get_contents($com
 $vendorDir = \is_array($composer) && \is_array($composer['config'] ?? null) && \is_string($composer['config']['vendor-dir'] ?? null) ? $composer['config']['vendor-dir'] : 'vendor';
 $vendorDir = $cwd.'/'.trim($vendorDir, '/');
 $projectPaths = [];
-if (is_file($vendorDir.'/autoload.php') && realpath($vendorDir) !== realpath(__DIR__.'/vendor')) {
+if (is_file($vendorDir.'/autoload.php') && realpath($vendorDir.'/autoload.php') !== $bridgeAutoload) {
     $bridgeLoader->unregister();
     require_once $vendorDir.'/autoload.php';
     $bridgeLoader->register(true);
@@ -95,25 +103,26 @@ foreach ($bootstrapFiles as $bootstrapFile) {
 }
 BootstrapFilesRunner::mergeNewAutoloadFunctions($autoloadFunctionsBefore);
 
-$rules = [];
-foreach ($container->getServicesByTag('phpstan.rules.rule') as $rule) {
-    \assert($rule instanceof Rule);
-
-    // PHPStan's own rules need its full analyser; only third-party rules are bridged.
-    if (str_starts_with($rule::class, 'PHPStan\\')) {
-        continue;
+$selection = BridgedRules::select($container->getServicesByTag('phpstan.rules.rule'));
+foreach ($selection->skipped as $ruleClass => $reason) {
+    // PHPStan's own rules are always left out: only the others are worth a line.
+    if (!str_starts_with($ruleClass, 'PHPStan\\')) {
+        fwrite(STDERR, sprintf("[bridge] skipped %s: %s\n", $ruleClass, $reason));
     }
+}
+$rules = $selection->bridged;
 
-    // Virtual nodes (InClassNode, CollectedDataNode...) are produced by PHPStan's
-    // NodeScopeResolver, which does not run here; the bridge builds only these.
-    $nodeType = $rule->getNodeType();
-    if (str_starts_with($nodeType, 'PHPStan\\Node\\') && !\in_array($nodeType, [FileNode::class, ExecutionEndNode::class, ReturnStatementsNode::class, FunctionReturnStatementsNode::class, MethodReturnStatementsNode::class, ClosureReturnStatementsNode::class], true)) {
-        fwrite(STDERR, sprintf("[bridge] skipped %s: virtual node %s is not supported\n", $rule::class, $nodeType));
+// `--list`: print which rules the bridge runs and which it leaves out, as JSON, and stop.
+if (\in_array('--list', $argv, true)) {
+    echo json_encode([
+        'paths' => $paths,
+        // PHPStan's CLI adds the level's rules from this parameter; the container built here has none of them.
+        'level' => $container->getParameter('level'),
+        'bridged' => array_map(static fn (object $rule): string => $rule::class, $rules),
+        'skipped' => $selection->skipped,
+    ], \JSON_PRETTY_PRINT | \JSON_UNESCAPED_SLASHES | \JSON_THROW_ON_ERROR), "\n";
 
-        continue;
-    }
-
-    $rules[] = $rule;
+    exit(0);
 }
 
 // The parser PHPStan analyses with, minus its cache: it runs the extensions'
