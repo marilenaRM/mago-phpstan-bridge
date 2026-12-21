@@ -121,12 +121,25 @@ The others are PHPStan handlers the analyser does not redo:
   class with `Closure::bind()` is not known). Dependency tracking (`track*Dependency()`) is a no-op: it feeds
   PHPStan's result cache.
 - Types come from Mago. Where Mago infers another type than PHPStan, a rule sees Mago's, and its
-  findings can differ. Measured on Kimai with the example rules, the remaining differences come from:
-  Symfony Config builder chains, which
-  PHPStan types as `NodeParentInterface|null` and Mago precisely; a variable PHPStan keeps as an error
-  type after `(string)` of a union with an array; `match` arms one of them thinks unreachable.
+  findings can differ. On a method call the bridge keeps PHPStan's verdict where Mago's type would
+  hide it: a call none of whose receiver's members has the method is an error type, and what is
+  called on that is mixed (Symfony Config's `NodeDefinition::end()`, which PHPStan types as
+  `NodeParentInterface|null`, Mago as the union it declares); a call PHPStan resolves to an
+  implicit `never` (a non-generic class given type arguments in `@return`) is `never`. Where Mago
+  records no type, as in a `match` arm it deems unreachable and PHPStan walks, a literal, a
+  parameter, a property, a method call and an instantiation are typed from the expression.
+  Measured on Kimai with the example rules, the remaining differences come from flow, which Mago's
+  types by position do not carry:
+  - a variable PHPStan keeps as an error type after `(string)` of a union with an array, assigned
+    in an `if`: Mago types the cast `string`, and the variable read after the `if` is Mago's;
+  - an instantiation, which PHPStan types as exactly its class (`ClassReflection::asFinal()`), as
+    does the variable it is assigned to: a method of it returning `$this` then has side effects
+    only maybe, where the bridge, with Mago's type of the variable, finds them certain.
 - Native types: Mago keeps none, so what PHPStan derives from them (the `TypeError` of `get_class()`
-  on a value not known natively as an object) is not produced.
+  on a value not known natively as an object) is not produced. Declarations would give them for
+  parameters, properties and call results only; on Kimai the values are local variables (a
+  `foreach` value, the result of a call assigned earlier), whose native type PHPStan infers with a
+  flow analysis of its own, native narrowing (`instanceof`, `is_object()`) included.
 - `getFunction()` inside a property hook: the bridge has no reflection to build it from.
 - The `use` adaptations of a trait reached through another trait are not applied, only those
   of the analysed class's own `use`.
