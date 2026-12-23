@@ -1338,7 +1338,7 @@ final class FlowAnalyser
      */
     private function mayHaveHooks(Expr $at): bool
     {
-        $supportsPropertyHooks = $this->scope->withPhpVersionAt($at)->getPhpVersion()->supportsPropertyHooks();
+        $supportsPropertyHooks = $this->scope->at($at)->getPhpVersion()->supportsPropertyHooks();
 
         return $this->checkWholePhpVersionRange ? !$supportsPropertyHooks->no() : $supportsPropertyHooks->yes();
     }

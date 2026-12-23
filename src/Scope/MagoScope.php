@@ -14,6 +14,7 @@ use PhpParser\Node\Name;
 use PhpParser\Node\PropertyHook;
 use PhpParser\Node\Stmt\ClassMethod;
 use PhpParser\Node\Stmt\Function_;
+use PhpParser\NodeFinder;
 use PHPStan\Node\Expr\TypeExpr;
 use PHPStan\Php\PhpVersions;
 use PHPStan\Reflection\ClassConstantReflection;
@@ -36,10 +37,12 @@ use PHPStan\Type\MixedType;
 use PHPStan\Type\NeverType;
 use PHPStan\Type\NullType;
 use PHPStan\Type\ObjectType;
+use PHPStan\Type\StaticType;
 use PHPStan\Type\StringType;
 use PHPStan\Type\ThisType;
 use PHPStan\Type\Type;
 use PHPStan\Type\TypeCombinator;
+use PHPStan\Type\TypeWithClassName;
 use PHPStan\Type\UnionType;
 
 /**
@@ -56,7 +59,7 @@ final class MagoScope extends UnsupportedScope
     /** @var non-empty-string|null */
     private readonly ?string $namespace;
 
-    private ?Node $versionNode = null;
+    private ?Node $node = null;
 
     /** @var \WeakMap<Expr, Type|false> what phpstanCallType() found, false for none */
     private \WeakMap $callTypes;
@@ -95,12 +98,13 @@ final class MagoScope extends UnsupportedScope
     }
 
     /**
-     * The scope a node sees for `getPhpVersion()`: the `PHP_VERSION_ID` guards around it narrow it.
+     * The scope a node sees: the `PHP_VERSION_ID` guards around it narrow `getPhpVersion()`, and
+     * `getVariableType()` answers for the variables it reads.
      */
-    public function withPhpVersionAt(Node $node): self
+    public function at(Node $node): self
     {
         $scope = clone $this;
-        $scope->versionNode = $node;
+        $scope->node = $node;
 
         return $scope;
     }
@@ -111,7 +115,7 @@ final class MagoScope extends UnsupportedScope
      */
     public function getPhpVersion(): PhpVersions
     {
-        return new PhpVersions(null === $this->versionNode ? $this->phpVersionId : PhpVersionGuards::at($this->versionNode, $this->phpVersionId));
+        return new PhpVersions(null === $this->node ? $this->phpVersionId : PhpVersionGuards::at($this->node, $this->phpVersionId));
     }
 
     public function getFile(): string
@@ -217,6 +221,39 @@ final class MagoScope extends UnsupportedScope
         }
 
         return $name->toString();
+    }
+
+    /**
+     * MutatingScope::resolveTypeByName(): `static` and the ancestors of the class the code is in
+     * keep the late static binding; a closure bound to another class is not known here.
+     */
+    public function resolveTypeByName(Name $name): TypeWithClassName
+    {
+        $class = $this->getClassReflection();
+        if (null !== $class && 'static' === $name->toLowerString()) {
+            return new StaticType($class);
+        }
+
+        $className = $this->resolveName($name);
+
+        return (null === $class ? null : (new ThisType($class))->getAncestorWithClassName($className)) ?? new ObjectType($className);
+    }
+
+    /**
+     * The type of the variable where the node the rule receives reads it: Mago types expressions,
+     * not variables. A variable the node does not read is only known when it is a parameter.
+     */
+    public function getVariableType(string $variableName): Type
+    {
+        $read = null === $this->node ? null : (new NodeFinder())->findFirst(
+            $this->node,
+            static fn (Node $node): bool => $node instanceof Variable && $node->name === $variableName,
+        );
+        if ($read instanceof Variable) {
+            return $this->getType($read);
+        }
+
+        return $this->parameterType($variableName) ?? throw UnsupportedScopeMethod::named(__FUNCTION__);
     }
 
     /**

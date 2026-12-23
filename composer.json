@@ -23,10 +23,16 @@
     },
     "scripts": {
         "stan": "phpstan analyse",
-        "parity": "@php bin/compare.php fixtures",
+        "parity": [
+            "@php bin/compare.php fixtures",
+            "@php bin/compare.php fixtures-disallowed-calls"
+        ],
         "qa": [
             "@stan",
             "@parity"
         ]
+    },
+    "require-dev": {
+        "spaze/phpstan-disallowed-calls": "^4.15"
     }
 }

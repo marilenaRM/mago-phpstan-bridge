@@ -24,6 +24,8 @@ final class ContextVisitor extends NodeVisitorAbstract
 
     private const BODY_OF_CLOSURE = 'magoBridgeBodyOfClosure';
 
+    private const SEEN = 'magoBridgeSeen';
+
     /** @var list<array{?string, ?string}> class name, trait name; innermost last */
     private array $classes = [];
 
@@ -101,7 +103,14 @@ final class ContextVisitor extends NodeVisitorAbstract
             $this->anonymousFunctions[] = $bodyOfClosure;
         }
 
+        foreach (self::namesSeenIn($node) as $name) {
+            $name?->setAttribute(self::SEEN, true);
+        }
+
         $function = end($this->functions) ?: null;
+        if (($node instanceof Node\Name || $node instanceof Node\Identifier || $node instanceof Node\ComplexType) && !$node->hasAttribute(self::SEEN)) {
+            return null;
+        }
         ($this->onNode)($node, $this->namespace, $className, $traitName, $function, end($this->anonymousFunctions) ?: null);
 
         if ($node instanceof Node\Stmt\Trait_) {
@@ -137,6 +146,25 @@ final class ContextVisitor extends NodeVisitorAbstract
         }
 
         return null;
+    }
+
+    /**
+     * The names, identifiers and types PHPStan's handlers hand to the rules as nodes of their own.
+     * The others (the class of a `new`, of a static call or of an `instanceof`, the parent and
+     * interfaces of a class, the traits it uses, the members of a union type…) are only seen
+     * through the node that holds them.
+     *
+     * @return list<Node|null>
+     */
+    private static function namesSeenIn(Node $node): array
+    {
+        return match (true) {
+            $node instanceof Node\Expr\ClassConstFetch => [$node->class, $node->name],
+            $node instanceof Node\Expr\ConstFetch => [$node->name],
+            $node instanceof Node\Param, $node instanceof Node\Stmt\Property => [$node->type],
+            $node instanceof Node\Stmt\Function_, $node instanceof Node\Stmt\ClassMethod, $node instanceof Node\Expr\Closure, $node instanceof Node\Expr\ArrowFunction => [$node->returnType],
+            default => [],
+        };
     }
 
     public function leaveNode(Node $node): null
