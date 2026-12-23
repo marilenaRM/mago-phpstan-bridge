@@ -129,7 +129,7 @@ final class PhpstanRulesPlugin implements Plugin, AfterFileAnalysisHook
             $anonymousFunction,
         );
         $onNode = function (Node $node, ?string $namespace, ?string $className, ?string $traitName, Node\Stmt\Function_|Node\Stmt\ClassMethod|Node\PropertyHook|null $function, Node\Expr\Closure|Node\Expr\ArrowFunction|null $anonymousFunction) use ($context, $source, $scopeFor, $ignores): void {
-            $this->dispatch($node, $context, $source->contents, $ignores, $scopeFor($namespace, $className, $traitName, $function, $anonymousFunction)->withPhpVersionAt($node));
+            $this->dispatch($node, $context, $source->contents, $ignores, $scopeFor($namespace, $className, $traitName, $function, $anonymousFunction)->at($node));
 
             // What PHPStan's ClassMethodHandler, FunctionHandler and ClosureProcessor emit after the body;
             // the order is not a rule's concern. Inside a closure, getFunction() stays the enclosing one.

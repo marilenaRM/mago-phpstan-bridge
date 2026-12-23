@@ -33,7 +33,15 @@ trait as `getTraitReflection()`, and `$this` typed as the class.
 An anonymous class gets the class reflection PHPStan gives it
 (`ReflectionProvider::getAnonymousClassReflection()`).
 
-Three virtual nodes are built:
+A name, an identifier or a type is handed to the rules on its own only where PHPStan's handlers do
+it: the class and the name of `Foo::BAR`, a constant, the type of a parameter or of a property, a
+return type. The others (the class of a `new`, of a static call or of an `instanceof`, a parent,
+an interface, a trait used, a member of a union type) are only seen through the node that holds them.
+
+A first-class callable is handed over as PHPStan does, as a `FunctionCallableNode`,
+`MethodCallableNode`, `StaticMethodCallableNode` or `InstantiationCallableNode` instead of the call.
+
+Three other virtual nodes are built:
 
 - `FileNode`, the whole file, as PHPStan builds it.
 - `ExecutionEndNode` and `ReturnStatementsNode` (`MethodReturnStatementsNode`,
@@ -108,13 +116,14 @@ The others are PHPStan handlers the analyser does not redo:
 
 ## Not supported
 
-- Virtual nodes other than the three above (`InClassNode`, `InClassMethodNode`,
+- Virtual nodes other than those above (`InClassNode`, `InClassMethodNode`,
   arrow functions' and property hooks' return statements, `CollectedDataNode`…) and
   therefore collectors: they come from PHPStan's analyser, which does not run here.
 - PHPStan's own rules.
 - `Scope` methods other than `getType`, `getNativeType` (= inferred type: Mago keeps no
   separate native type), `getScopeType`, `getClassReflection`, `getTraitReflection`, `isInClass`, `isInTrait`,
-  `getNamespace`, `resolveName`, `getFile`, `getFileDescription`, `getFunction`,
+  `getNamespace`, `resolveName`, `resolveTypeByName`, `getVariableType` (of a variable the rule's node
+  reads, or of a parameter), `getFile`, `getFileDescription`, `getFunction`,
   `getFunctionType`, `getPhpVersion`, `getIterableKeyType`, `getIterableValueType`, `isInAnonymousFunction`,
   `getAnonymousFunctionReturnType` (native return type only), `canCallMethod`, `canAccessConstant`,
   `canAccessProperty`, `canReadProperty` (from the class the code is in: a closure bound to another
@@ -174,9 +183,11 @@ composer install   # also downloads the Mago binary
 composer qa        # PHPStan on the bridge, then the parity check
 ```
 
-`composer parity` (`bin/compare.php fixtures`) runs PHPStan and Mago + bridge on `fixtures/`, with
+`composer parity` (`bin/compare.php <directory>`) runs PHPStan and Mago + bridge on `fixtures/`, with
 the rules of `fixtures/phpstan.neon`, and fails unless both report the same findings: same file,
-line, identifier and message.
+line, identifier and message. It then does the same on `fixtures-disallowed-calls/`, with the rules
+of a published package,
+[spaze/phpstan-disallowed-calls](https://github.com/spaze/phpstan-disallowed-calls), and the sets it ships.
 
 The worker is wired as a Mago extension host in `fixtures/mago.toml`; `MAGO_PHPSTAN_CONFIG`
 names the PHPStan config whose `rules:` it runs.

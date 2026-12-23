@@ -1,0 +1,76 @@
+# spaze/phpstan-disallowed-calls, as a project configures it: the sets it ships, and one entry at
+# least for each of its rules. No level: PHPStan's own rules are not bridged.
+includes:
+    - ../vendor/spaze/phpstan-disallowed-calls/extension.neon
+    - ../vendor/spaze/phpstan-disallowed-calls/disallowed-dangerous-calls.neon
+    - ../vendor/spaze/phpstan-disallowed-calls/disallowed-execution-calls.neon
+    - ../vendor/spaze/phpstan-disallowed-calls/disallowed-insecure-calls.neon
+    - ../vendor/spaze/phpstan-disallowed-calls/disallowed-loose-calls.neon
+    - ../vendor/spaze/phpstan-disallowed-calls/disallowed-non-timing-safe-calls.neon
+
+parameters:
+    customRulesetUsed: true
+    phpVersion: 80300
+    paths:
+        - src
+    disallowedFunctionCalls:
+        -
+            function: 'DisallowedCalls\helper()'
+            message: 'use Service::run()'
+            allowInMethods:
+                - 'DisallowedCalls\Service::allowed()'
+    disallowedMethodCalls:
+        -
+            method: 'DisallowedCalls\Contract::run()'
+            message: 'not through the contract'
+        -
+            method: 'DateTime::modify()'
+        -
+            method: 'DisallowedCalls\Service::__construct()'
+            message: 'use the factory'
+        -
+            method: 'DisallowedCalls\Contract::__construct()'
+            message: 'no implementation is instantiated'
+    disallowedStaticCalls:
+        -
+            method: 'DisallowedCalls\Service::create()'
+    disallowedNamespaces:
+        -
+            namespace: 'DisallowedCalls\Legacy\*'
+            message: 'legacy code'
+    disallowedClasses:
+        -
+            class: 'DisallowedCalls\Forbidden'
+            allowInReturnType: true
+    disallowedConstants:
+        -
+            constant: 'PHP_OS'
+        -
+            class: 'DisallowedCalls\Service'
+            constant: 'OLD'
+    disallowedEnums:
+        -
+            enum: 'DisallowedCalls\Suit'
+            case: 'Spades'
+    disallowedSuperglobals:
+        -
+            superglobal: '$_GET'
+    disallowedAttributes:
+        -
+            attribute: 'DisallowedCalls\Marker'
+    disallowedProperties:
+        -
+            property: 'DisallowedCalls\Service::$state'
+        -
+            property: 'DisallowedCalls\Service::$shared'
+    disallowedControlStructures:
+        -
+            structure:
+                - 'goto'
+                - 'elseif'
+                - 'else'
+                - 'switch'
+                - 'require'
+    disallowedKeywords:
+        -
+            keyword: 'global'

@@ -7,9 +7,13 @@ namespace MagoPhpstanBridge;
 use PHPStan\Node\ClosureReturnStatementsNode;
 use PHPStan\Node\ExecutionEndNode;
 use PHPStan\Node\FileNode;
+use PHPStan\Node\FunctionCallableNode;
 use PHPStan\Node\FunctionReturnStatementsNode;
+use PHPStan\Node\InstantiationCallableNode;
+use PHPStan\Node\MethodCallableNode;
 use PHPStan\Node\MethodReturnStatementsNode;
 use PHPStan\Node\ReturnStatementsNode;
+use PHPStan\Node\StaticMethodCallableNode;
 use PHPStan\Rules\Rule;
 
 /**
@@ -28,6 +32,10 @@ final readonly class BridgedRules
         FunctionReturnStatementsNode::class,
         MethodReturnStatementsNode::class,
         ClosureReturnStatementsNode::class,
+        FunctionCallableNode::class,
+        MethodCallableNode::class,
+        StaticMethodCallableNode::class,
+        InstantiationCallableNode::class,
     ];
 
     /**
