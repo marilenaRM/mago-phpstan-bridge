@@ -1,6 +1,7 @@
 # spaze/phpstan-disallowed-calls, as a project configures it: the sets it ships, and one entry at
 # least for each of its rules. No level: PHPStan's own rules are not bridged.
 includes:
+    - ../vendor/phpstan/phpstan/conf/bleedingEdge.neon
     - ../vendor/spaze/phpstan-disallowed-calls/extension.neon
     - ../vendor/spaze/phpstan-disallowed-calls/disallowed-dangerous-calls.neon
     - ../vendor/spaze/phpstan-disallowed-calls/disallowed-execution-calls.neon
