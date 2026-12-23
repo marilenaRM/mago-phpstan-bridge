@@ -31,6 +31,7 @@ use PHPStan\Command\BootstrapFilesRunner;
 use PHPStan\DependencyInjection\ContainerFactory;
 use PHPStan\File\FileFinder;
 use PHPStan\Parser\Parser;
+use PHPStan\PharAutoloader;
 use PHPStan\Php\ConfiguredPhpVersionRangeHelper;
 use PHPStan\Php\PhpVersion;
 use PHPStan\Php\PhpVersionFactory;
@@ -77,6 +78,9 @@ if (is_file($vendorDir.'/autoload.php') && realpath($vendorDir.'/autoload.php') 
         $projectPaths[] = $cwd;
     }
 }
+
+// Like PHPStan's binary: configurations name files inside the archive by this alias, as conf/bleedingEdge.neon does.
+Phar::loadPhar(dirname((string) (new ReflectionClass(PharAutoloader::class))->getFileName()).'/phpstan.phar', 'phpstan.phar');
 
 $tmp = sys_get_temp_dir().'/mago-phpstan-bridge';
 $factory = new ContainerFactory($cwd);
